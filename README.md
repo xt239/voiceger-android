@@ -1,5 +1,7 @@
 # Voiceger Android
 
+**中文** | [日本語](README_JA.md)
+
 **Voiceger Android** 是开源项目 [zunzun999/voiceger_v2](https://github.com/zunzun999/voiceger_v2) 的全原生 Android（`arm64-v8a`）端侧移植版，将 **GPT-SoVITS v2 俊达萌多语言 TTS**、**RVC v2 实时级歌声/人声转换**、**手机本地 `.pth` 直导** 以及 **UVR5 MDX-Net 人声伴奏分离** 整合到单个离线 APK 中，完全本地运行、无需联网。
 
 ---
@@ -26,6 +28,12 @@
 ### 4. 内置 AI 算力跑分 & 导出音频管理
 - **AI 算力跑分**：固定标准负载（TTS 100 tok + 4.0s VITS、RVC 6.58s、MDX 5.92s），编译与纯推理分开计时，支持同机多后端对比进度条及一键复制/分享成绩单。
 - **音频管理**：TTS/RVC 输出卡片支持播放、分享、随手删除，「模型设备」页提供全部已导出音频列表、空间统计与一键清空。
+
+---
+
+## 下载安装
+
+打包好的全芯片一体离线 APK（`Voiceger-Universal-v2.1.0.apk`，约 1.16 GB，内置全部模型与骁龙/通用 NPU 驱动，安装即用）请在 [Releases](https://github.com/xt239/voiceger-android/releases) 页面下载。
 
 ---
 
