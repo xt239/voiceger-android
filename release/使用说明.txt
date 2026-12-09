@@ -1,0 +1,24 @@
+Voiceger Android v2.1.0（俊达萌 TTS + RVC 全芯片一体离线版）
+==============================================================
+
+【一键安装（全安卓通用，仅需这 1 个 APK，无需任何扩展包！）】
+直接安装：Voiceger-Universal-v2.1.0.apk（内置全部离线模型 + 骁龙 Hexagon HTP NPU + 通用 NPU NNAPI + ARM64 6核 CPU）
+- 首次打开 App 自动解压内置模型（约 15 秒），解压完即可 100% 离线使用！
+- 自动识别芯片：
+  • 高通骁龙手机（8 Gen 2 / 8 Gen 3 / 8 Elite / 8e5 / 7+ 等）：自动启用满血骁龙 Hexagon HTP NPU（V68~V81 驱动已内置）
+  • 联发科天玑 / 紫光展锐(带NPU) / 三星 Exynos / Google Tensor / 麒麟：自动启用通用 NPU (NNAPI)，亦可一键切换 ARM64 6核 CPU
+
+【v2.1.0 全部功能】
+- TTS 语音合成：采用最优混合调度（T2S 静态 KV-Cache 走低延迟 6核 INT8 + 亚像素纯卷积 SoVITS V2 声码器跑 NPU），支持 8 种俊达萌情感 + 中/日/英混合 + 播放与分享 WAV
+- RVC 歌声变声：亚像素纯卷积声码器跑满 NPU（较 CPU 提速 40 倍以上）+ CPU/NPU 并发流水线，支持选音频 / 「从视频提取」直接抽 MP4/MKV/MOV/WEBM 音轨 / 现场录音 / 分享 WAV
+- RVC「自动提取人声再变声（试验）」开关（默认关闭）：内置 UVR5 MDX-Net (Kim_Vocal_2) 去除 BGM 与伴奏，仅送纯人声进 RVC，并支持子开关「变声后自动混回原伴奏」一键生成立体声完整翻唱
+- RVC「自动音高适配（试验）」开关（默认关闭）：源声音过低或过高时自动升降 4~8 半音贴合俊达萌音域
+- RVC 多角色音色与手机直导 .pth：支持在手机上直接导入任意标准 RVC v2 (f0, 48k/40k/32k) `.pth` 权重，本地 2 秒自动转为满血 NPU 模型，支持多角色自由切换与删除
+- 已导出音频管理：TTS/RVC 输出卡片支持一键删除，「模型设备」页提供全部已导出音频列表（显示总占用空间，支持逐个播放/分享/删除及一键全部清空）
+- 内置「算力跑分」页：固定标准负载测试 TTS + RVC + MDX 人声分离真实推理算力，支持同机多后端对比及一键复制/分享成绩单发群聊
+
+【开源与署名】
+- 原项目仓库：https://github.com/zunzun999/voiceger_v2
+- 人声分离模型：Ultimate Vocal Remover (UVR5 MDX-Net / Kim_Vocal_2, MIT)
+- Android 移植作者：xt & Gemini 4 Neon
+- 俊达萌（ずんだもん）音源使用请遵守东北俊子官方规约：https://zunko.jp/con_ongen_kiyaku.html

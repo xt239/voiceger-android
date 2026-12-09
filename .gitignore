@@ -1,0 +1,45 @@
+# Signing keys & local environment (NEVER commit)
+*.jks
+*.keystore
+keystore.properties
+local.properties
+
+# Large release binaries (upload via GitHub Releases instead)
+release/*.apk
+release/*.idsig
+release/*.7z
+release/*.zip
+*.apk
+*.idsig
+*.aab
+*.7z
+*.pth
+*.ckpt
+*.onnx
+*.bin
+*.wav
+
+# Local toolchains, caches, and model workspaces
+.tools/
+.cache/
+.venv/
+.patch_tmp/
+weights/
+exported_models/
+upstream/
+
+# Android / Gradle build outputs
+android/.gradle/
+android/.idea/
+android/build/
+android/app/build/
+android/app/.cxx/
+android/app/src/main/assets/*.zip
+android/app/src/main/jniLibs/
+
+# Python / OS artifacts
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+model_export/test_outputs/
