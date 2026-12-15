@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -13,8 +15,8 @@ android {
         applicationId = "com.voiceger.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 2
-        versionName = "2.1.0"
+        versionCode = 3
+        versionName = "2.2.0"
 
         ndk {
             // Snapdragon 8 Elite Gen 5 (SM8850) is 64-bit arm64-v8a only
@@ -37,7 +39,7 @@ android {
     signingConfigs {
         create("release") {
             val propsFile = rootProject.file("keystore.properties")
-            val props = java.util.Properties()
+            val props = Properties()
             if (propsFile.exists()) {
                 propsFile.inputStream().use { props.load(it) }
             }

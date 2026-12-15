@@ -8,10 +8,13 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.voiceger.android.audio.AudioIO
 import com.voiceger.android.audio.SimpleMicRecorder
+import com.voiceger.android.audio.VocalMidiExporter
 import com.voiceger.android.frontend.TargetLanguage
 import com.voiceger.android.inference.ComputeBackend
+import com.voiceger.android.inference.CustomTtsRef
 import com.voiceger.android.inference.DeviceMemoryInfo
 import com.voiceger.android.inference.EmotionPreset
+import com.voiceger.android.inference.GptSovitsToOnnxConverter
 import com.voiceger.android.inference.ModelFileStatus
 import com.voiceger.android.inference.ModelManager
 import com.voiceger.android.inference.OutputAudioItem
@@ -21,6 +24,8 @@ import com.voiceger.android.inference.RvcParams
 import com.voiceger.android.inference.RvcVoiceProfile
 import com.voiceger.android.inference.TtsEngine
 import com.voiceger.android.inference.TtsParams
+import com.voiceger.android.inference.TtsReferenceExtractor
+import com.voiceger.android.inference.TtsVoiceProfile
 import com.voiceger.android.inference.VocalSeparatorEngine
 import com.voiceger.android.nativebridge.NativeBridge
 import kotlin.math.roundToInt
@@ -70,7 +75,11 @@ data class VoicegerUiState(
     val errorMessage: String? = null,
 
     // TTS state
+    val ttsVoices: List<TtsVoiceProfile> = emptyList(),
+    val selectedTtsVoiceId: String = "zundamon",
     val presets: List<EmotionPreset> = emptyList(),
+    val customTtsRefs: List<CustomTtsRef> = emptyList(),
+    val selectedRefId: String = "preset:neutral",
     val selectedEmotionId: String = "neutral",
     val targetLanguage: TargetLanguage = TargetLanguage.AUTO,
     val inputText: String = "こんにちは、ずんだもんなのだ！你好，欢迎使用 Voiceger 本地语音合成！Hello Zundamon!",
@@ -96,6 +105,11 @@ data class VoicegerUiState(
     val filterRadius: Int = 3,
     val rvcOutputFile: File? = null,
     val rvcMetrics: String = "",
+    val midiAutoBpm: Boolean = true,
+    val midiBpm: Int = 120,
+    val midiIncludePitchBend: Boolean = false,
+    val rvcMidiFile: File? = null,
+    val rvcMidiMetrics: String = "",
 
     // Playback
     val playingPath: String? = null,
@@ -185,14 +199,29 @@ class VoicegerViewModel(application: Application) : AndroidViewModel(application
     fun refreshSystemStatus() {
         val statuses = modelManager.inspectModels()
         val presets = runCatching { ttsEngine.loadPresetsOnly() }.getOrDefault(emptyList())
+        val ttsVoices = modelManager.listTtsVoices()
+        val customRefs = modelManager.listCustomTtsRefs()
         val qnnReady = modelManager.isSnapdragonNpuPackReady()
         val voices = modelManager.listRvcVoices()
         val outputs = modelManager.listOutputFiles()
         _uiState.update { cur ->
             val validVoiceId = if (voices.any { it.id == cur.selectedRvcVoiceId }) cur.selectedRvcVoiceId else "zundamon"
+            val validTtsVoiceId = if (ttsVoices.any { it.id == cur.selectedTtsVoiceId }) cur.selectedTtsVoiceId else "zundamon"
+            val validRefId = when {
+                cur.selectedRefId.startsWith("custom:") -> {
+                    val cid = cur.selectedRefId.removePrefix("custom:")
+                    if (customRefs.any { it.id == cid }) cur.selectedRefId else "preset:neutral"
+                }
+                cur.selectedRefId.startsWith("preset:") -> cur.selectedRefId
+                else -> "preset:${cur.selectedEmotionId}"
+            }
             cur.copy(
                 modelsRootPath = modelManager.modelsRoot.absolutePath,
                 modelStatuses = statuses,
+                ttsVoices = ttsVoices,
+                selectedTtsVoiceId = validTtsVoiceId,
+                customTtsRefs = customRefs,
+                selectedRefId = validRefId,
                 rvcVoices = voices,
                 selectedRvcVoiceId = validVoiceId,
                 outputFiles = outputs,
@@ -228,7 +257,171 @@ class VoicegerViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(backend = available[nextIdx], errorMessage = null) }
     }
 
-    fun setEmotion(id: String) = _uiState.update { it.copy(selectedEmotionId = id) }
+    fun selectTtsVoice(voiceId: String) {
+        val cur = _uiState.value
+        val voice = cur.ttsVoices.firstOrNull { it.id == voiceId }
+        val nextRefId = if (voice?.defaultRefId != null && cur.customTtsRefs.any { it.id == voice.defaultRefId }) {
+            "custom:${voice.defaultRefId}"
+        } else {
+            cur.selectedRefId
+        }
+        _uiState.update {
+            it.copy(
+                selectedTtsVoiceId = voiceId,
+                selectedRefId = nextRefId,
+                errorMessage = null
+            )
+        }
+    }
+
+    fun selectTtsRef(refId: String) {
+        val emoId = if (refId.startsWith("preset:")) refId.removePrefix("preset:") else _uiState.value.selectedEmotionId
+        _uiState.update { it.copy(selectedRefId = refId, selectedEmotionId = emoId, errorMessage = null) }
+    }
+
+    fun setEmotion(id: String) = selectTtsRef("preset:$id")
+
+    fun createCustomTtsRef(
+        audioUri: Uri,
+        refName: String,
+        refText: String,
+        refLang: TargetLanguage
+    ) {
+        if (_uiState.value.isBusy) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isBusy = true,
+                    errorMessage = null,
+                    statusMessage = "正在提取零样本参考音色特征..."
+                )
+            }
+            try {
+                val ref = TtsReferenceExtractor.createCustomReference(
+                    context = getApplication(),
+                    audioUri = audioUri,
+                    refName = refName,
+                    refText = refText,
+                    refLang = refLang,
+                    modelsRoot = modelManager.modelsRoot,
+                    onProgress = { msg -> _uiState.update { it.copy(statusMessage = msg) } }
+                )
+                val refs = modelManager.listCustomTtsRefs()
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        customTtsRefs = refs,
+                        selectedRefId = "custom:${ref.id}",
+                        statusMessage = "已添加自定义参考音色「${ref.name}」，可立即克隆朗读！",
+                        memInfo = modelManager.getMemoryInfo()
+                    )
+                }
+            } catch (e: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        errorMessage = "提取参考音频失败: ${e.message}",
+                        statusMessage = "提取失败"
+                    )
+                }
+            }
+        }
+    }
+
+    fun deleteCustomTtsRef(refId: String) {
+        if (_uiState.value.isBusy) return
+        val cur = _uiState.value
+        val target = cur.customTtsRefs.firstOrNull { it.id == refId }
+        if (target != null && cur.playingPath == target.previewWavFile.absolutePath) {
+            stopPlayback()
+        }
+        modelManager.deleteCustomTtsRef(refId)
+        val refs = modelManager.listCustomTtsRefs()
+        _uiState.update { s ->
+            val nextRef = if (s.selectedRefId == "custom:$refId") "preset:neutral" else s.selectedRefId
+            s.copy(
+                customTtsRefs = refs,
+                selectedRefId = nextRef,
+                statusMessage = "已删除自定义参考音色"
+            )
+        }
+    }
+
+    fun importTtsVoice(
+        ckptUri: Uri?,
+        pthUri: Uri?,
+        voiceName: String,
+        refAudioUri: Uri?,
+        refText: String,
+        refLang: TargetLanguage
+    ) {
+        if (_uiState.value.isBusy) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isBusy = true,
+                    errorMessage = null,
+                    statusMessage = "开始本地转换 GPT-SoVITS v2 角色..."
+                )
+            }
+            try {
+                if (ttsEngine.isLoaded) {
+                    withContext(Dispatchers.IO) { ttsEngine.release() }
+                }
+                val voice = GptSovitsToOnnxConverter.convertToVoice(
+                    context = getApplication(),
+                    ckptUri = ckptUri,
+                    pthUri = pthUri,
+                    voiceName = voiceName,
+                    refAudioUri = refAudioUri,
+                    refText = refText,
+                    refLang = refLang,
+                    modelsRoot = modelManager.modelsRoot,
+                    onProgress = { msg -> _uiState.update { it.copy(statusMessage = msg) } }
+                )
+                val voices = modelManager.listTtsVoices()
+                val refs = modelManager.listCustomTtsRefs()
+                _uiState.update { cur ->
+                    cur.copy(
+                        isBusy = false,
+                        ttsVoices = voices,
+                        customTtsRefs = refs,
+                        selectedTtsVoiceId = voice.id,
+                        selectedRefId = if (voice.defaultRefId != null) "custom:${voice.defaultRefId}" else cur.selectedRefId,
+                        statusMessage = "已成功导入 TTS 角色「${voice.name}」(NPU 声码器就绪)！",
+                        memInfo = modelManager.getMemoryInfo()
+                    )
+                }
+            } catch (e: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        errorMessage = "导入 GPT-SoVITS 失败: ${e.message}",
+                        statusMessage = "导入失败"
+                    )
+                }
+            }
+        }
+    }
+
+    fun deleteTtsVoice(voiceId: String) {
+        if (_uiState.value.isBusy || voiceId == "zundamon") return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                ttsEngine.release()
+                modelManager.deleteTtsVoice(voiceId)
+            }
+            val voices = modelManager.listTtsVoices()
+            _uiState.update { cur ->
+                cur.copy(
+                    ttsVoices = voices,
+                    selectedTtsVoiceId = if (cur.selectedTtsVoiceId == voiceId) "zundamon" else cur.selectedTtsVoiceId,
+                    statusMessage = "已删除自定义 TTS 角色及其 NPU 缓存",
+                    memInfo = modelManager.getMemoryInfo()
+                )
+            }
+        }
+    }
     fun setLanguage(lang: TargetLanguage) = _uiState.update { it.copy(targetLanguage = lang) }
     fun setInputText(txt: String) = _uiState.update { it.copy(inputText = txt) }
     fun setTemperature(v: Float) = _uiState.update { it.copy(temperature = v) }
@@ -312,6 +505,7 @@ class VoicegerViewModel(application: Application) : AndroidViewModel(application
                 outputFiles = outputs,
                 ttsOutputFile = if (cur.ttsOutputFile?.absolutePath == file.absolutePath) null else cur.ttsOutputFile,
                 rvcOutputFile = if (cur.rvcOutputFile?.absolutePath == file.absolutePath) null else cur.rvcOutputFile,
+                rvcMidiFile = if (cur.rvcMidiFile?.absolutePath == file.absolutePath) null else cur.rvcMidiFile,
                 statusMessage = "已删除 ${file.name}"
             )
         }
@@ -325,6 +519,7 @@ class VoicegerViewModel(application: Application) : AndroidViewModel(application
                 outputFiles = emptyList(),
                 ttsOutputFile = null,
                 rvcOutputFile = null,
+                rvcMidiFile = null,
                 statusMessage = "已清空全部导出音频（共 $count 个文件）"
             )
         }
@@ -332,6 +527,9 @@ class VoicegerViewModel(application: Application) : AndroidViewModel(application
     fun setProtect(v: Float) = _uiState.update { it.copy(protect = v) }
     fun setRmsMixRate(v: Float) = _uiState.update { it.copy(rmsMixRate = v) }
     fun setFilterRadius(v: Int) = _uiState.update { it.copy(filterRadius = v) }
+    fun setMidiAutoBpm(enabled: Boolean) = _uiState.update { it.copy(midiAutoBpm = enabled) }
+    fun setMidiBpm(bpm: Int) = _uiState.update { it.copy(midiBpm = bpm.coerceIn(60, 200)) }
+    fun setMidiIncludePitchBend(enabled: Boolean) = _uiState.update { it.copy(midiIncludePitchBend = enabled) }
 
     fun setBenchIncludeTts(v: Boolean) = _uiState.update { it.copy(benchIncludeTts = v) }
     fun setBenchIncludeRvc(v: Boolean) = _uiState.update { it.copy(benchIncludeRvc = v) }
@@ -446,8 +644,23 @@ class VoicegerViewModel(application: Application) : AndroidViewModel(application
                     withContext(Dispatchers.IO) { rvcEngine.release() }
                 }
 
+                val selectedVoice = state.ttsVoices.firstOrNull { it.id == state.selectedTtsVoiceId }
+                    ?: modelManager.listTtsVoices().first()
+                val selectedCustomRef = if (state.selectedRefId.startsWith("custom:")) {
+                    val cid = state.selectedRefId.removePrefix("custom:")
+                    state.customTtsRefs.firstOrNull { it.id == cid }
+                } else {
+                    null
+                }
+                val presetEmoId = if (state.selectedRefId.startsWith("preset:")) {
+                    state.selectedRefId.removePrefix("preset:")
+                } else {
+                    state.selectedEmotionId
+                }
+
                 val params = TtsParams(
-                    emotionId = state.selectedEmotionId,
+                    emotionId = presetEmoId,
+                    customRef = selectedCustomRef,
                     language = state.targetLanguage,
                     temperature = state.temperature,
                     topK = state.topK,
@@ -458,10 +671,13 @@ class VoicegerViewModel(application: Application) : AndroidViewModel(application
                     text = state.inputText,
                     params = params,
                     backend = state.backend,
+                    voice = selectedVoice,
                     onProgress = { msg -> _uiState.update { it.copy(statusMessage = msg) } }
                 )
 
-                val outFile = File(modelManager.outputRoot, "tts_${state.selectedEmotionId}_${timestamp()}.wav")
+                val safeVoiceSlug = selectedVoice.name.replace(Regex("[^a-zA-Z0-9\\u4e00-\\u9fa5_-]"), "").take(16).ifEmpty { "tts" }
+                val refSlug = selectedCustomRef?.name?.replace(Regex("[^a-zA-Z0-9\\u4e00-\\u9fa5_-]"), "")?.take(12) ?: presetEmoId
+                val outFile = File(modelManager.outputRoot, "tts_${safeVoiceSlug}_${refSlug}_${timestamp()}.wav")
                 withContext(Dispatchers.IO) {
                     AudioIO.writeWav16(outFile, result.samples, result.sampleRate)
                 }
@@ -685,6 +901,154 @@ class VoicegerViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun exportRvcMidi() {
+        val state = _uiState.value
+        if (state.isBusy) return
+        if (!state.rvcReady) {
+            _uiState.update { it.copy(errorMessage = "RVC 模型文件不完整，请先到「模型」页导入模型包") }
+            return
+        }
+        val uri = state.rvcInputUri
+        if (uri == null) {
+            _uiState.update { it.copy(errorMessage = "请先选择音频/视频文件或录制人声") }
+            return
+        }
+
+        viewModelScope.launch {
+            stopPlayback()
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, statusMessage = "准备提取人声音高导出 MIDI...") }
+            try {
+                if (ttsEngine.isLoaded) {
+                    _uiState.update { it.copy(statusMessage = "释放 TTS 模型内存...") }
+                    withContext(Dispatchers.IO) { ttsEngine.release() }
+                }
+
+                val params = RvcParams(
+                    f0UpKey = state.f0UpKey,
+                    autoPitchShift = state.autoPitchShift,
+                    protect = state.protect,
+                    rmsMixRate = state.rmsMixRate,
+                    filterRadius = state.filterRadius
+                )
+                val midiFile = File(modelManager.outputRoot, "rvc_vocal_${timestamp()}.mid")
+                val workDir = File(getApplication<Application>().cacheDir, "rvc_midi_work_${System.currentTimeMillis()}").apply { mkdirs() }
+                val totalStartMs = System.currentTimeMillis()
+                val metrics: String
+                val noteCount: Int
+                val resolvedBpm: Int
+                val updateUiBpm: Boolean
+
+                try {
+                    _uiState.update { it.copy(statusMessage = "流式解码音轨到临时缓存...") }
+                    val rawPcmFile = File(workDir, "raw_input.pcm")
+                    val decodedPcm = AudioIO.decodeUriToPcmFile(getApplication(), uri, rawPcmFile)
+
+                    val bpmText: String
+                    if (state.midiAutoBpm) {
+                        _uiState.update { it.copy(statusMessage = "正在自动检测音频曲速 (BPM)...") }
+                        val est = withContext(Dispatchers.Default) {
+                            VocalMidiExporter.estimateBpmFromPcmFile(decodedPcm)
+                        }
+                        resolvedBpm = est.bpm
+                        bpmText = if (est.confident) "${est.bpm} (自动检测)" else "${est.bpm} (默认回退)"
+                        updateUiBpm = est.confident
+                    } else {
+                        resolvedBpm = state.midiBpm
+                        bpmText = "${state.midiBpm} (手动)"
+                        updateUiBpm = false
+                    }
+
+                    val input16kF32: File
+                    val total16k: Long
+                    val peak16k: Float
+                    var sepNote = ""
+
+                    if (state.extractVocals) {
+                        if (rvcEngine.isLoaded) {
+                            _uiState.update { it.copy(statusMessage = "为人声分离释放 RVC 内存...") }
+                            withContext(Dispatchers.IO) { rvcEngine.release() }
+                        }
+                        val sep = vocalSeparator.separatePcmFileStreaming(
+                            pcm = decodedPcm,
+                            workDir = workDir,
+                            keepInstrumental = false,
+                            backend = state.backend,
+                            onProgress = { msg -> _uiState.update { it.copy(statusMessage = msg) } }
+                        )
+                        rawPcmFile.delete()
+                        input16kF32 = sep.vocal16kF32File
+                        total16k = sep.vocal16kSamples
+                        peak16k = sep.vocalPeakAbs
+                        sepNote = String.format(Locale.US, "\n人声分离: %s (%.2fs)", sep.backendNote, sep.elapsedMs / 1000.0)
+                    } else {
+                        _uiState.update { it.copy(statusMessage = "流式重采样至 16kHz 单声道...") }
+                        val mono16kFile = File(workDir, "mono_16k.f32")
+                        val (cnt, pk) = AudioIO.pcmFileToMono16kF32(decodedPcm, mono16kFile)
+                        rawPcmFile.delete()
+                        input16kF32 = mono16kFile
+                        total16k = cnt
+                        peak16k = pk
+                    }
+
+                    val pitchRes = rvcEngine.extractPitchForMidi16kF32(
+                        in16kF32File = input16kF32,
+                        total16kSamples = total16k,
+                        inputPeakAbs = peak16k,
+                        params = params,
+                        backend = state.backend,
+                        onProgress = { msg -> _uiState.update { it.copy(statusMessage = msg) } }
+                    )
+
+                    _uiState.update { it.copy(statusMessage = "生成 VOCALOID 标准 MIDI 文件...") }
+                    val summary = withContext(Dispatchers.IO) {
+                        VocalMidiExporter.exportVocalMidi(
+                            f0Hz = pitchRes.f0Hz,
+                            rms100fps = pitchRes.rms100fps,
+                            outFile = midiFile,
+                            semitoneShift = pitchRes.effectiveUpKey,
+                            bpm = resolvedBpm,
+                            includePitchBend = state.midiIncludePitchBend
+                        )
+                    }
+                    noteCount = summary.noteCount
+                    val totalElapsedMs = System.currentTimeMillis() - totalStartMs
+                    val shiftText = if (pitchRes.effectiveUpKey > 0) "+${pitchRes.effectiveUpKey}" else "${pitchRes.effectiveUpKey}"
+                    val pbText = if (summary.includePitchBend) "含弯音(±2半音)" else "纯音符(无弯音)"
+                    metrics = String.format(
+                        Locale.US,
+                        "音符 %d 个 | 音域 %s~%s | 时长 %.2fs\nBPM %s | 量化 2~16分(含三连音) | 移调 %s半音 | %s | 耗时 %.2fs\nRMVPE:%s%s%s",
+                        summary.noteCount, summary.minNoteName, summary.maxNoteName, summary.durationSec,
+                        bpmText, shiftText, pbText, totalElapsedMs / 1000.0,
+                        pitchRes.rmvpeBackendNote, pitchRes.autoPitchNote, sepNote
+                    )
+                } finally {
+                    workDir.deleteRecursively()
+                }
+
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        midiBpm = if (updateUiBpm) resolvedBpm else it.midiBpm,
+                        rvcMidiFile = midiFile,
+                        rvcMidiMetrics = metrics,
+                        outputFiles = modelManager.listOutputFiles(),
+                        statusMessage = "MIDI 导出完成（共 $noteCount 个音符）",
+                        memInfo = modelManager.getMemoryInfo()
+                    )
+                }
+            } catch (e: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        errorMessage = "MIDI 导出失败: ${e.message}",
+                        statusMessage = "MIDI 导出出错",
+                        memInfo = modelManager.getMemoryInfo()
+                    )
+                }
+            }
+        }
+    }
+
     fun runBenchmark() {
         val state = _uiState.value
         if (state.isBusy) return
@@ -867,7 +1231,7 @@ class VoicegerViewModel(application: Application) : AndroidViewModel(application
                         appendLine("  ${it.headline} | ${it.backendTag}")
                     }
                     appendLine("──────────")
-                    append("Voiceger v2.1.0 · https://github.com/zunzun999/voiceger_v2")
+                    append("Voiceger v2.2.0 · https://github.com/zunzun999/voiceger_v2")
                 }
 
                 val report = BenchmarkReport(

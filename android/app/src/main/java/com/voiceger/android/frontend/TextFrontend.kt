@@ -126,19 +126,21 @@ class TextFrontend(private val modelsRoot: File) {
     }
 
     /**
-     * Splits long input text into sentence chunks (<= ~45 chars per chunk) so each sentence
-     * decodes cleanly inside the static KV-cache window (MAX_CACHE=768) without attention drift.
+     * Splits long input text into sentence chunks (<= ~maxChars chars per chunk) so each sentence
+     * decodes cleanly inside the static KV-cache window (MAX_CACHE=512) without attention drift.
      */
-    fun splitSentences(text: String): List<String> {
+    fun splitSentences(text: String, maxChars: Int = 60): List<String> {
         val cleaned = text.trim()
         if (cleaned.isEmpty()) return emptyList()
+        val softLimit = (maxChars * 3 / 5).coerceAtLeast(18)
+        val hardLimit = maxChars.coerceAtLeast(24)
         val result = ArrayList<String>()
         val sb = StringBuilder()
         for (ch in cleaned) {
             sb.append(ch)
             val isStrongBreak = ch in charArrayOf('。', '！', '？', '!', '?', '\n') && sb.length >= 4
-            val isSoftBreak = ch in charArrayOf('，', ',', '、', ';', '；') && sb.length >= 36
-            if (isStrongBreak || isSoftBreak || sb.length >= 60) {
+            val isSoftBreak = ch in charArrayOf('，', ',', '、', ';', '；') && sb.length >= softLimit
+            if (isStrongBreak || isSoftBreak || sb.length >= hardLimit) {
                 val s = sb.toString().trim()
                 if (s.isNotEmpty()) result.add(s)
                 sb.clear()

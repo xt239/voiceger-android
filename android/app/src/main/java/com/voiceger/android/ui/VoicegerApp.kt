@@ -6,26 +6,58 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.MediaPlayer
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -35,16 +67,20 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import com.voiceger.android.audio.SimpleMicRecorder
 import com.voiceger.android.frontend.TargetLanguage
 import com.voiceger.android.inference.ComputeBackend
+import kotlinx.coroutines.delay
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private val ZundamonGreen = Color(0xFF4CAF50)
 private val ZundamonDarkGreen = Color(0xFF2E7D32)
 private val ZundamonSurface = Color(0xFFF3FAF3)
+private val EmphasizedEasing = CubicBezierEasing(0.2f, 0.0f, 0.0f, 1.0f)
 private const val UPSTREAM_REPO_URL = "https://github.com/zunzun999/voiceger_v2"
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -93,19 +129,19 @@ fun VoicegerApp(viewModel: VoicegerViewModel) {
                     NavigationBarItem(
                         selected = state.selectedTab == 0,
                         onClick = { viewModel.selectTab(0) },
-                        icon = { Icon(Icons.Default.RecordVoiceOver, contentDescription = "TTS") },
+                        icon = { AnimatedTabIcon(state.selectedTab == 0, Icons.Default.RecordVoiceOver, "TTS") },
                         label = { Text("TTS 合成") }
                     )
                     NavigationBarItem(
                         selected = state.selectedTab == 1,
                         onClick = { viewModel.selectTab(1) },
-                        icon = { Icon(Icons.Default.GraphicEq, contentDescription = "RVC") },
+                        icon = { AnimatedTabIcon(state.selectedTab == 1, Icons.Default.GraphicEq, "RVC") },
                         label = { Text("RVC 变声") }
                     )
                     NavigationBarItem(
                         selected = state.selectedTab == 2,
                         onClick = { viewModel.selectTab(2) },
-                        icon = { Icon(Icons.Default.Speed, contentDescription = "Benchmark") },
+                        icon = { AnimatedTabIcon(state.selectedTab == 2, Icons.Default.Speed, "Benchmark") },
                         label = { Text("算力跑分") }
                     )
                     NavigationBarItem(
@@ -114,7 +150,7 @@ fun VoicegerApp(viewModel: VoicegerViewModel) {
                             viewModel.refreshSystemStatus()
                             viewModel.selectTab(3)
                         },
-                        icon = { Icon(Icons.Default.Memory, contentDescription = "Models") },
+                        icon = { AnimatedTabIcon(state.selectedTab == 3, Icons.Default.Memory, "Models") },
                         label = { Text("模型设备") }
                     )
                 }
@@ -155,15 +191,56 @@ fun VoicegerApp(viewModel: VoicegerViewModel) {
                     }
                 }
 
-                when (state.selectedTab) {
-                    0 -> TtsScreen(state, viewModel)
-                    1 -> RvcScreen(state, viewModel)
-                    2 -> BenchmarkScreen(state, viewModel)
-                    else -> ModelsScreen(state, viewModel)
+                AnimatedContent(
+                    targetState = state.selectedTab,
+                    modifier = Modifier.weight(1f),
+                    transitionSpec = {
+                        val dir = if (targetState > initialState) 1 else -1
+                        val enter = slideInHorizontally(
+                            animationSpec = spring(
+                                dampingRatio = 0.82f,
+                                stiffness = Spring.StiffnessMediumLow
+                            )
+                        ) { width -> dir * (width / 5) } +
+                            fadeIn(animationSpec = tween(240, easing = EmphasizedEasing)) +
+                            scaleIn(
+                                initialScale = 0.96f,
+                                animationSpec = spring(
+                                    dampingRatio = 0.85f,
+                                    stiffness = Spring.StiffnessMediumLow
+                                )
+                            )
+                        val exit = slideOutHorizontally(
+                            animationSpec = tween(200, easing = EmphasizedEasing)
+                        ) { width -> -dir * (width / 7) } +
+                            fadeOut(animationSpec = tween(150, easing = FastOutLinearInEasing)) +
+                            scaleOut(
+                                targetScale = 0.97f,
+                                animationSpec = tween(180, easing = EmphasizedEasing)
+                            )
+                        enter togetherWith exit
+                    },
+                    label = "tabSwitch"
+                ) { tab ->
+                    when (tab) {
+                        0 -> TtsScreen(state, viewModel)
+                        1 -> RvcScreen(state, viewModel)
+                        2 -> BenchmarkScreen(state, viewModel)
+                        else -> ModelsScreen(state, viewModel)
+                    }
                 }
             }
         }
     }
+}
+
+private fun queryDisplayName(context: Context, uri: Uri): String {
+    var name = uri.lastPathSegment ?: "media"
+    context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+        val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+        if (idx >= 0 && cursor.moveToFirst()) name = cursor.getString(idx)
+    }
+    return name
 }
 
 @Composable
@@ -179,6 +256,40 @@ private fun TtsScreen(state: VoicegerUiState, vm: VoicegerViewModel) {
         }
     }
 
+    var showImportVoiceDialog by remember { mutableStateOf(false) }
+    var showAddRefDialog by remember { mutableStateOf(false) }
+
+    if (showImportVoiceDialog) {
+        ImportTtsVoiceDialog(
+            context = context,
+            onDismiss = { showImportVoiceDialog = false },
+            onConfirm = { ckptUri, pthUri, voiceName, refUri, refText, refLang ->
+                showImportVoiceDialog = false
+                vm.importTtsVoice(ckptUri, pthUri, voiceName, refUri, refText, refLang)
+            }
+        )
+    }
+
+    if (showAddRefDialog) {
+        AddCustomRefDialog(
+            context = context,
+            onDismiss = { showAddRefDialog = false },
+            onConfirm = { audioUri, refName, refText, refLang ->
+                showAddRefDialog = false
+                vm.createCustomTtsRef(audioUri, refName, refText, refLang)
+            }
+        )
+    }
+
+    val selectedVoice = state.ttsVoices.firstOrNull { it.id == state.selectedTtsVoiceId }
+    val selectedVoiceName = selectedVoice?.name ?: "俊达萌"
+    val selectedCustomRef = if (state.selectedRefId.startsWith("custom:")) {
+        val cid = state.selectedRefId.removePrefix("custom:")
+        state.customTtsRefs.firstOrNull { it.id == cid }
+    } else {
+        null
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -186,43 +297,160 @@ private fun TtsScreen(state: VoicegerUiState, vm: VoicegerViewModel) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("1. 选择俊达萌情感预设", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            val emotionList = if (state.presets.isNotEmpty()) {
-                state.presets.map { it.id to "${it.nameEn} (${it.nameJa})" }
-            } else {
-                listOf(
-                    "neutral" to "Neutral", "sweet" to "Sweet", "snippy" to "Snippy",
-                    "sexy" to "Sexy", "whispering" to "Whispering", "murmuring" to "Murmuring",
-                    "exhausted" to "Exhausted", "sobbing" to "Sobbing"
-                )
-            }
-            for ((id, label) in emotionList) {
-                FilterChip(
-                    selected = state.selectedEmotionId == id,
-                    onClick = { vm.setEmotion(id) },
-                    label = { Text(label, fontSize = 12.sp) }
+        Text("0. 选择 TTS 角色（支持直导 GPT-SoVITS v2）", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val voices = state.ttsVoices.ifEmpty {
+                        listOf(
+                            com.voiceger.android.inference.TtsVoiceProfile(
+                                id = "zundamon",
+                                name = "俊达萌 (内置)",
+                                isBuiltin = true,
+                                ttsDir = File("")
+                            )
+                        )
+                    }
+                    for (voice in voices) {
+                        FilterChip(
+                            selected = voice.id == state.selectedTtsVoiceId,
+                            onClick = { vm.selectTtsVoice(voice.id) },
+                            label = { Text(voice.name, fontSize = 12.sp) }
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { showImportVoiceDialog = true },
+                        enabled = !state.isBusy,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.AddCircleOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("导入 GPT-SoVITS v2 (.ckpt/.pth)", fontSize = 12.sp)
+                    }
+                    if (selectedVoice != null && !selectedVoice.isBuiltin) {
+                        OutlinedButton(
+                            onClick = { vm.deleteTtsVoice(selectedVoice.id) },
+                            enabled = !state.isBusy,
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFC62828))
+                        ) {
+                            Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("删角色", fontSize = 12.sp)
+                        }
+                    }
+                }
+                Text(
+                    "支持同时或单独导入 GPT (.ckpt) 与 SoVITS v2 (.pth)，自动 INT8 量化 + NPU 声码器加速。",
+                    fontSize = 11.sp,
+                    color = Color.Gray
                 )
             }
         }
 
-        val curPreset = state.presets.firstOrNull { it.id == state.selectedEmotionId }
-        if (curPreset != null && curPreset.previewWavFile.exists()) {
-            OutlinedButton(
-                onClick = { vm.togglePlayFile(curPreset.previewWavFile) },
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Icon(
-                    if (state.playingPath == curPreset.previewWavFile.absolutePath) Icons.Default.Stop else Icons.Default.PlayArrow,
-                    contentDescription = null
-                )
-                Spacer(Modifier.width(6.dp))
-                Text("试听参考音色：${curPreset.nameJa}")
+        Text("1. 选择参考音色 / 零样本克隆", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val emotionList = if (state.presets.isNotEmpty()) {
+                        state.presets.map { it.id to "${it.nameEn} (${it.nameJa})" }
+                    } else {
+                        listOf(
+                            "neutral" to "Neutral", "sweet" to "Sweet", "snippy" to "Snippy",
+                            "sexy" to "Sexy", "whispering" to "Whispering", "murmuring" to "Murmuring",
+                            "exhausted" to "Exhausted", "sobbing" to "Sobbing"
+                        )
+                    }
+                    for ((id, label) in emotionList) {
+                        FilterChip(
+                            selected = state.selectedRefId == "preset:$id",
+                            onClick = { vm.selectTtsRef("preset:$id") },
+                            label = { Text(label, fontSize = 12.sp) }
+                        )
+                    }
+                }
+
+                if (state.customTtsRefs.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        for (cref in state.customTtsRefs) {
+                            FilterChip(
+                                selected = state.selectedRefId == "custom:${cref.id}",
+                                onClick = { vm.selectTtsRef("custom:${cref.id}") },
+                                label = { Text("★ ${cref.name}", fontSize = 12.sp) }
+                            )
+                        }
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { showAddRefDialog = true },
+                        enabled = !state.isBusy,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.LibraryMusic, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("+ 自定义参考音频 (3~10s)", fontSize = 12.sp)
+                    }
+                    if (selectedCustomRef != null) {
+                        if (selectedCustomRef.previewWavFile.exists()) {
+                            OutlinedButton(onClick = { vm.togglePlayFile(selectedCustomRef.previewWavFile) }) {
+                                Icon(
+                                    if (state.playingPath == selectedCustomRef.previewWavFile.absolutePath) Icons.Default.Stop else Icons.Default.PlayArrow,
+                                    contentDescription = "试听",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = { vm.deleteCustomTtsRef(selectedCustomRef.id) },
+                            enabled = !state.isBusy,
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFC62828))
+                        ) {
+                            Icon(Icons.Default.Delete, contentDescription = "删除参考", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+
+                if (selectedCustomRef != null) {
+                    Text(
+                        "参考台词（${selectedCustomRef.refLanguage.label}）：${selectedCustomRef.refText}",
+                        fontSize = 11.sp,
+                        color = ZundamonDarkGreen
+                    )
+                } else {
+                    val emoId = state.selectedRefId.removePrefix("preset:")
+                    val curPreset = state.presets.firstOrNull { it.id == emoId }
+                    if (curPreset != null && curPreset.previewWavFile.exists()) {
+                        OutlinedButton(
+                            onClick = { vm.togglePlayFile(curPreset.previewWavFile) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(
+                                if (state.playingPath == curPreset.previewWavFile.absolutePath) Icons.Default.Stop else Icons.Default.PlayArrow,
+                                contentDescription = null
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("试听参考音色：${curPreset.nameJa}")
+                        }
+                    }
+                }
             }
         }
 
@@ -304,24 +532,26 @@ private fun TtsScreen(state: VoicegerUiState, vm: VoicegerViewModel) {
             placeholder = { Text("输入中文、日本語、English 或混合文本...") }
         )
 
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("采样参数", fontWeight = FontWeight.Medium, fontSize = 13.sp)
-                Text(
-                    "Temperature: ${"%.2f".format(state.temperature)}  |  Top-K: ${state.topK}  |  RepPenalty: ${"%.2f".format(state.repetitionPenalty)}",
-                    fontSize = 12.sp
-                )
-                Slider(
-                    value = state.temperature,
-                    onValueChange = { vm.setTemperature(it) },
-                    valueRange = 0.2f..1.5f
-                )
-                Slider(
-                    value = state.topK.toFloat(),
-                    onValueChange = { vm.setTopK(it.toInt()) },
-                    valueRange = 1f..40f
-                )
-            }
+        CollapsibleSectionCard(
+            title = "采样参数",
+            summary = "Temp ${"%.2f".format(state.temperature)} · Top-K ${state.topK} · Rep ${"%.2f".format(state.repetitionPenalty)}"
+        ) {
+            HorizontalDivider()
+            SpringSlider(
+                label = "Temperature",
+                valueText = "%.2f".format(state.temperature),
+                value = state.temperature,
+                onValueChange = { vm.setTemperature(it) },
+                valueRange = 0.2f..1.5f
+            )
+            SpringSlider(
+                label = "Top-K (Rep ${"%.2f".format(state.repetitionPenalty)})",
+                valueText = "${state.topK}",
+                value = state.topK.toFloat(),
+                onValueChange = { vm.setTopK(it.roundToInt()) },
+                valueRange = 1f..40f,
+                discreteSteps = 38
+            )
         }
 
         Button(
@@ -333,7 +563,7 @@ private fun TtsScreen(state: VoicegerUiState, vm: VoicegerViewModel) {
         ) {
             Icon(Icons.Default.AutoAwesome, contentDescription = null)
             Spacer(Modifier.width(8.dp))
-            Text(if (state.isBusy) state.statusMessage else "生成语音 (${state.backend.label})")
+            Text(if (state.isBusy) state.statusMessage else "使用「$selectedVoiceName」生成 (${state.backend.shortLabel})")
         }
 
         if (state.ttsOutputFile != null) {
@@ -352,34 +582,408 @@ private fun TtsScreen(state: VoicegerUiState, vm: VoicegerViewModel) {
 }
 
 @Composable
+private fun ImportTtsVoiceDialog(
+    context: Context,
+    onDismiss: () -> Unit,
+    onConfirm: (Uri?, Uri?, String, Uri?, String, TargetLanguage) -> Unit
+) {
+    var ckptUri by remember { mutableStateOf<Uri?>(null) }
+    var ckptName by remember { mutableStateOf("未选择（可选，留空复用俊达萌 GPT）") }
+    var pthUri by remember { mutableStateOf<Uri?>(null) }
+    var pthName by remember { mutableStateOf("未选择（可选，留空复用俊达萌 SoVITS）") }
+    var voiceName by remember { mutableStateOf("") }
+    var refUri by remember { mutableStateOf<Uri?>(null) }
+    var refFileName by remember { mutableStateOf("可选：选择或现场录制 3~10s 默认参考音频") }
+    var refText by remember { mutableStateOf("") }
+    var refLang by remember { mutableStateOf(TargetLanguage.AUTO) }
+    var isRecordingRef by remember { mutableStateOf(false) }
+
+    val ckptPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            ckptUri = uri
+            val fn = queryDisplayName(context, uri)
+            ckptName = fn
+            if (voiceName.isBlank()) voiceName = fn.substringBeforeLast('.')
+        }
+    }
+    val pthPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            pthUri = uri
+            val fn = queryDisplayName(context, uri)
+            pthName = fn
+            if (voiceName.isBlank()) voiceName = fn.substringBeforeLast('.')
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("导入 GPT-SoVITS v2 角色", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = { ckptPicker.launch(arrayOf("*/*")) },
+                    enabled = !isRecordingRef,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("选 GPT (.ckpt): $ckptName", fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = { pthPicker.launch(arrayOf("*/*")) },
+                    enabled = !isRecordingRef,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("选 SoVITS (.pth): $pthName", fontSize = 12.sp)
+                }
+                OutlinedTextField(
+                    value = voiceName,
+                    onValueChange = { voiceName = it },
+                    label = { Text("角色名称") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                HorizontalDivider()
+                ReferenceAudioInputRow(
+                    context = context,
+                    selectedLabel = refFileName,
+                    onAudioPicked = { uri, label, _, _ ->
+                        refUri = uri
+                        refFileName = label
+                    },
+                    onRecordingStateChanged = { isRecordingRef = it }
+                )
+                if (refUri != null) {
+                    OutlinedTextField(
+                        value = refText,
+                        onValueChange = { refText = it },
+                        label = { Text("默认参考音频的准确台词（必填）") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        for (lang in TargetLanguage.entries) {
+                            FilterChip(
+                                selected = refLang == lang,
+                                onClick = { refLang = lang },
+                                label = { Text(lang.label, fontSize = 11.sp) }
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(ckptUri, pthUri, voiceName, refUri, refText, refLang) },
+                enabled = !isRecordingRef && (ckptUri != null || pthUri != null) && (refUri == null || refText.isNotBlank())
+            ) {
+                Text("开始转换")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+@Composable
+private fun AddCustomRefDialog(
+    context: Context,
+    onDismiss: () -> Unit,
+    onConfirm: (Uri, String, String, TargetLanguage) -> Unit
+) {
+    var audioUri by remember { mutableStateOf<Uri?>(null) }
+    var fileLabel by remember { mutableStateOf("未选择（支持音频/视频文件或现场录音）") }
+    var refName by remember { mutableStateOf("") }
+    var refText by remember { mutableStateOf("") }
+    var refLang by remember { mutableStateOf(TargetLanguage.AUTO) }
+    var isRecordingRef by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("添加自定义参考音频（零样本克隆）", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                ReferenceAudioInputRow(
+                    context = context,
+                    selectedLabel = fileLabel,
+                    onAudioPicked = { uri, label, suggestedName, _ ->
+                        audioUri = uri
+                        fileLabel = label
+                        if (refName.isBlank() && !suggestedName.isNullOrBlank()) {
+                            refName = suggestedName
+                        }
+                    },
+                    onRecordingStateChanged = { isRecordingRef = it }
+                )
+                OutlinedTextField(
+                    value = refName,
+                    onValueChange = { refName = it },
+                    label = { Text("参考标签名（如：某角色-开心）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = refText,
+                    onValueChange = { refText = it },
+                    label = { Text("参考音频中的准确台词（必填）") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text("参考音频语言：", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    for (lang in TargetLanguage.entries) {
+                        FilterChip(
+                            selected = refLang == lang,
+                            onClick = { refLang = lang },
+                            label = { Text(lang.label, fontSize = 11.sp) }
+                        )
+                    }
+                }
+                Text(
+                    "建议 3~10 秒清晰人声干声（现场录音满 10 秒自动停止，文件超 10 秒自动截取前 10 秒）。",
+                    fontSize = 11.sp,
+                    color = Color.Gray
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { audioUri?.let { onConfirm(it, refName, refText, refLang) } },
+                enabled = !isRecordingRef && audioUri != null && refText.isNotBlank()
+            ) {
+                Text("提取特征")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+@Composable
+private fun ReferenceAudioInputRow(
+    context: Context,
+    selectedLabel: String,
+    onAudioPicked: (Uri, String, String?, File?) -> Unit,
+    onRecordingStateChanged: (Boolean) -> Unit
+) {
+    val recorder = remember { SimpleMicRecorder() }
+    var isRecording by remember { mutableStateOf(false) }
+    var recordSr by remember { mutableStateOf(48000) }
+    var recordStartMs by remember { mutableStateOf(0L) }
+    var elapsedSec by remember { mutableStateOf(0f) }
+    var recordedFile by remember { mutableStateOf<File?>(null) }
+    var mediaPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+    var isPlayingPreview by remember { mutableStateOf(false) }
+
+    fun stopPreview() {
+        mediaPlayer?.runCatching {
+            if (isPlaying) stop()
+            release()
+        }
+        mediaPlayer = null
+        isPlayingPreview = false
+    }
+
+    fun startMicRecording() {
+        stopPreview()
+        val chosenSr = when {
+            recorder.start(48000) -> 48000
+            recorder.start(16000) -> 16000
+            else -> 0
+        }
+        if (chosenSr > 0) {
+            recordSr = chosenSr
+            recordStartMs = System.currentTimeMillis()
+            elapsedSec = 0f
+            isRecording = true
+            onRecordingStateChanged(true)
+        } else {
+            Toast.makeText(context, "无法启动麦克风录音，请授予录音权限", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun stopMicRecording() {
+        if (!isRecording) return
+        val durSec = ((System.currentTimeMillis() - recordStartMs) / 1000f).coerceAtLeast(elapsedSec)
+        isRecording = false
+        onRecordingStateChanged(false)
+        val dest = File(context.cacheDir, "tts_ref_mic_${System.currentTimeMillis()}.wav")
+        val saved = recorder.stopAndSaveWav(dest, recordSr)
+        if (saved != null && durSec >= 0.5f) {
+            recordedFile = saved
+            val secLabel = "%.1f".format(durSec.coerceAtMost(10.0f))
+            onAudioPicked(Uri.fromFile(saved), "现场录音 (${secLabel}s)", "现场录音", saved)
+        } else {
+            saved?.delete()
+            Toast.makeText(context, "录音过短（至少需 0.5 秒），请重试", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            stopPreview()
+            recordedFile = null
+            val fn = queryDisplayName(context, uri)
+            onAudioPicked(uri, fn, fn.substringBeforeLast('.'), null)
+        }
+    }
+
+    val micPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            startMicRecording()
+        } else {
+            Toast.makeText(context, "未授予麦克风录音权限", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    LaunchedEffect(isRecording) {
+        if (isRecording) {
+            while (isRecording) {
+                elapsedSec = (System.currentTimeMillis() - recordStartMs) / 1000f
+                if (elapsedSec >= 10.0f) {
+                    stopMicRecording()
+                    break
+                }
+                delay(100L)
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (isRecording) {
+                recorder.stopAndSaveWav(File(context.cacheDir, "_discard_ref.wav"), recordSr)?.delete()
+                onRecordingStateChanged(false)
+            }
+            stopPreview()
+        }
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = { picker.launch(arrayOf("*/*")) },
+                enabled = !isRecording,
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+            ) {
+                Icon(Icons.Default.AudioFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("选文件", fontSize = 12.sp)
+            }
+            Button(
+                onClick = {
+                    if (isRecording) {
+                        stopMicRecording()
+                    } else {
+                        val granted = ContextCompat.checkSelfPermission(
+                            context, Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (granted) startMicRecording()
+                        else micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                },
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                colors = if (isRecording)
+                    ButtonDefaults.buttonColors(containerColor = Color(0xFFD32F2F))
+                else ButtonDefaults.buttonColors()
+            ) {
+                Icon(
+                    if (isRecording) Icons.Default.Stop else Icons.Default.Mic,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    if (isRecording) "停止 (${"%.1f".format(elapsedSec)}/10s)" else "现场录音",
+                    fontSize = 12.sp
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = selectedLabel,
+                fontSize = 11.sp,
+                color = if (isRecording) Color(0xFFD32F2F) else Color.DarkGray,
+                modifier = Modifier.weight(1f)
+            )
+            val previewFile = recordedFile
+            if (!isRecording && previewFile != null && previewFile.exists()) {
+                TextButton(
+                    onClick = {
+                        if (isPlayingPreview) {
+                            stopPreview()
+                        } else {
+                            stopPreview()
+                            runCatching {
+                                val mp = MediaPlayer().apply {
+                                    setDataSource(previewFile.absolutePath)
+                                    setOnCompletionListener { isPlayingPreview = false }
+                                    prepare()
+                                    start()
+                                }
+                                mediaPlayer = mp
+                                isPlayingPreview = true
+                            }
+                        }
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                ) {
+                    Icon(
+                        if (isPlayingPreview) Icons.Default.Stop else Icons.Default.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(2.dp))
+                    Text(if (isPlayingPreview) "停止" else "试听", fontSize = 11.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun RvcScreen(state: VoicegerUiState, vm: VoicegerViewModel) {
     val context = LocalContext.current
-
-    fun queryDisplayName(uri: Uri): String {
-        var name = uri.lastPathSegment ?: "media"
-        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (idx >= 0 && cursor.moveToFirst()) name = cursor.getString(idx)
-        }
-        return name
-    }
 
     val audioPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri != null) vm.setRvcInputAudio(uri, queryDisplayName(uri), fromVideo = false)
+        if (uri != null) vm.setRvcInputAudio(uri, queryDisplayName(context, uri), fromVideo = false)
     }
 
     val videoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri != null) vm.setRvcInputAudio(uri, queryDisplayName(uri), fromVideo = true)
+        if (uri != null) vm.setRvcInputAudio(uri, queryDisplayName(context, uri), fromVideo = true)
     }
 
     val pthPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri != null) vm.importRvcPth(uri, queryDisplayName(uri))
+        if (uri != null) vm.importRvcPth(uri, queryDisplayName(context, uri))
     }
 
     val selectedVoice = state.rvcVoices.firstOrNull { it.id == state.selectedRvcVoiceId }
@@ -496,121 +1100,225 @@ private fun RvcScreen(state: VoicegerUiState, vm: VoicegerViewModel) {
             }
         }
 
-        Text("2. RVC 变声参数", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                // Experimental MDX-Net Vocal Extraction Switch (default OFF)
+        val pitchLabel = if (state.f0UpKey > 0) "+${state.f0UpKey}" else "${state.f0UpKey}"
+        val rvcParamSummary = buildList {
+            if (state.extractVocals) {
+                add(if (state.remixInstrumental) "人声分离+混伴奏" else "仅分离人声")
+            }
+            if (state.autoPitchShift) {
+                add("自动音高")
+            }
+            add("变调 $pitchLabel")
+            add("Protect ${"%.2f".format(state.protect)}")
+            add("RMS ${"%.2f".format(state.rmsMixRate)}")
+            add("滤波 ${state.filterRadius}")
+        }.joinToString(" · ")
+        CollapsibleSectionCard(
+            title = "2. RVC 变声参数",
+            summary = rvcParamSummary
+        ) {
+            HorizontalDivider()
+            // Experimental MDX-Net Vocal Extraction Switch (default OFF)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "自动提取人声再变声（试验）",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        color = ZundamonDarkGreen
+                    )
+                    Text(
+                        "使用内置 UVR MDX-Net 去除 BGM/伴奏，仅将纯人声送入 RVC",
+                        fontSize = 11.sp,
+                        color = Color.Gray
+                    )
+                }
+                Switch(
+                    checked = state.extractVocals,
+                    onCheckedChange = { vm.setExtractVocals(it) }
+                )
+            }
+
+            if (state.extractVocals) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            "自动提取人声再变声（试验）",
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 13.sp,
-                            color = ZundamonDarkGreen
+                            "变声后自动混回原伴奏",
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 12.sp
                         )
                         Text(
-                            "使用内置 UVR MDX-Net 去除 BGM/伴奏，仅将纯人声送入 RVC",
+                            "开启后输出完整立体声翻唱成品；关闭则仅输出纯人声干声",
                             fontSize = 11.sp,
                             color = Color.Gray
                         )
                     }
                     Switch(
-                        checked = state.extractVocals,
-                        onCheckedChange = { vm.setExtractVocals(it) }
+                        checked = state.remixInstrumental,
+                        onCheckedChange = { vm.setRemixInstrumental(it) }
                     )
                 }
+            }
 
-                if (state.extractVocals) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                "变声后自动混回原伴奏",
-                                fontWeight = FontWeight.Medium,
-                                fontSize = 12.sp
-                            )
-                            Text(
-                                "开启后输出完整立体声翻唱成品；关闭则仅输出纯人声干声",
-                                fontSize = 11.sp,
-                                color = Color.Gray
-                            )
-                        }
-                        Switch(
-                            checked = state.remixInstrumental,
-                            onCheckedChange = { vm.setRemixInstrumental(it) }
-                        )
-                    }
-                }
+            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
 
-                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-
-                // Experimental Auto Pitch Shift Switch (default OFF)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            "自动音高适配（试验）",
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 13.sp,
-                            color = ZundamonDarkGreen
-                        )
-                        Text(
-                            "源声音过低或过高时自动升降 4~8 半音以贴合俊达萌音域",
-                            fontSize = 11.sp,
-                            color = Color.Gray
-                        )
-                    }
-                    Switch(
-                        checked = state.autoPitchShift,
-                        onCheckedChange = { vm.setAutoPitchShift(it) }
+            // Experimental Auto Pitch Shift Switch (default OFF)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "自动音高适配（试验）",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        color = ZundamonDarkGreen
+                    )
+                    Text(
+                        "源声音过低或过高时自动升降 4~8 半音以贴合俊达萌音域",
+                        fontSize = 11.sp,
+                        color = Color.Gray
                     )
                 }
+                Switch(
+                    checked = state.autoPitchShift,
+                    onCheckedChange = { vm.setAutoPitchShift(it) }
+                )
+            }
 
-                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
 
+            SpringSlider(
+                label = "手动变调 (半音)",
+                valueText = pitchLabel,
+                value = state.f0UpKey.toFloat(),
+                onValueChange = { vm.setF0UpKey(it.roundToInt()) },
+                valueRange = -12f..12f,
+                discreteSteps = 23
+            )
+
+            SpringSlider(
+                label = "清辅音保护 (Protect)",
+                valueText = "%.2f".format(state.protect),
+                value = state.protect,
+                onValueChange = { vm.setProtect(it) },
+                valueRange = 0f..0.5f
+            )
+
+            SpringSlider(
+                label = "音量包络融合 (RMS Mix)",
+                valueText = "%.2f".format(state.rmsMixRate),
+                value = state.rmsMixRate,
+                onValueChange = { vm.setRmsMixRate(it) },
+                valueRange = 0f..1f
+            )
+
+            SpringSlider(
+                label = "音高中值滤波半径 (Median Filter)",
+                valueText = "${state.filterRadius}",
+                value = state.filterRadius.toFloat(),
+                onValueChange = { vm.setFilterRadius(it.roundToInt()) },
+                valueRange = 0f..7f,
+                discreteSteps = 6
+            )
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+            Text(
+                "MIDI 导出设置（VOCALOID / SynthV / OpenUtau）",
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 13.sp,
+                color = ZundamonDarkGreen
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "自动检测曲速 (Auto BPM)",
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 12.sp
+                    )
+                    Text(
+                        "从原音频/伴奏自动测算 BPM 写入 MIDI；关闭后可手动指定或倍速/半速微调",
+                        fontSize = 11.sp,
+                        color = Color.Gray
+                    )
+                }
+                Switch(
+                    checked = state.midiAutoBpm,
+                    onCheckedChange = { vm.setMidiAutoBpm(it) }
+                )
+            }
+            if (state.midiAutoBpm) {
                 Text(
-                    "手动变调 (半音): ${if (state.f0UpKey > 0) "+${state.f0UpKey}" else "${state.f0UpKey}"}",
-                    fontSize = 13.sp
+                    "当前曲速：${state.midiBpm} BPM（导出 MIDI 时自动测速并更新）",
+                    fontSize = 11.sp,
+                    color = Color.DarkGray
                 )
-                Slider(
-                    value = state.f0UpKey.toFloat(),
-                    onValueChange = { vm.setF0UpKey(it.toInt()) },
-                    valueRange = -12f..12f,
-                    steps = 23
+            } else {
+                SpringSlider(
+                    label = "MIDI 曲速 (BPM)",
+                    valueText = "${state.midiBpm} BPM",
+                    value = state.midiBpm.toFloat(),
+                    onValueChange = { vm.setMidiBpm(it.roundToInt()) },
+                    valueRange = 60f..200f
                 )
-
-                Text("清辅音保护 (Protect): ${"%.2f".format(state.protect)}", fontSize = 13.sp)
-                Slider(
-                    value = state.protect,
-                    onValueChange = { vm.setProtect(it) },
-                    valueRange = 0f..0.5f
-                )
-
-                Text("音量包络融合 (RMS Mix): ${"%.2f".format(state.rmsMixRate)}", fontSize = 13.sp)
-                Slider(
-                    value = state.rmsMixRate,
-                    onValueChange = { vm.setRmsMixRate(it) },
-                    valueRange = 0f..1f
-                )
-
-                Text("音高中值滤波半径 (Median Filter): ${state.filterRadius}", fontSize = 13.sp)
-                Slider(
-                    value = state.filterRadius.toFloat(),
-                    onValueChange = { vm.setFilterRadius(it.toInt()) },
-                    valueRange = 0f..7f,
-                    steps = 6
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { vm.setMidiBpm((state.midiBpm / 2.0).roundToInt()) },
+                        enabled = state.midiBpm / 2 >= 60,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(vertical = 4.dp)
+                    ) {
+                        Text("÷2 半速", fontSize = 11.sp)
+                    }
+                    OutlinedButton(
+                        onClick = { vm.setMidiBpm(state.midiBpm * 2) },
+                        enabled = state.midiBpm * 2 <= 200,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(vertical = 4.dp)
+                    ) {
+                        Text("×2 倍速", fontSize = 11.sp)
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "包含弯音曲线 (Pitch Bend ±2半音)",
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 12.sp
+                    )
+                    Text(
+                        "默认关闭输出干净音符；开启后写入颤音与滑音供 VOCALOID PIT 导入",
+                        fontSize = 11.sp,
+                        color = Color.Gray
+                    )
+                }
+                Switch(
+                    checked = state.midiIncludePitchBend,
+                    onCheckedChange = { vm.setMidiIncludePitchBend(it) }
                 )
             }
         }
@@ -627,6 +1335,50 @@ private fun RvcScreen(state: VoicegerUiState, vm: VoicegerViewModel) {
             Text(if (state.isBusy) state.statusMessage else "转换为「$selectedVoiceName」(${state.backend.shortLabel})")
         }
 
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilterChip(
+                selected = state.extractVocals,
+                onClick = { vm.setExtractVocals(!state.extractVocals) },
+                enabled = !state.isBusy,
+                label = {
+                    Text(
+                        if (state.extractVocals) "✓ 自动去伴奏 (MDX)" else "去伴奏 (含BGM请开启)",
+                        fontSize = 11.sp
+                    )
+                }
+            )
+            FilterChip(
+                selected = state.midiAutoBpm,
+                onClick = { vm.setMidiAutoBpm(!state.midiAutoBpm) },
+                enabled = !state.isBusy,
+                label = {
+                    Text(
+                        if (state.midiAutoBpm) "✓ 自动测 BPM" else "手动 ${state.midiBpm} BPM",
+                        fontSize = 11.sp
+                    )
+                }
+            )
+        }
+
+        OutlinedButton(
+            onClick = { vm.exportRvcMidi() },
+            enabled = !state.isBusy && !state.isRecordingMic,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(46.dp)
+        ) {
+            Icon(Icons.Default.MusicNote, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(
+                if (state.extractVocals) "提取纯人声旋律导出 MIDI（去伴奏 · VOCALOID）"
+                else "提取人声旋律导出 MIDI（未去伴奏 · 适合干声）",
+                fontSize = 12.sp
+            )
+        }
+
         if (state.rvcOutputFile != null) {
             OutputAudioCard(
                 title = "RVC 变声输出",
@@ -635,6 +1387,16 @@ private fun RvcScreen(state: VoicegerUiState, vm: VoicegerViewModel) {
                 isPlaying = state.playingPath == state.rvcOutputFile.absolutePath,
                 onTogglePlay = { vm.togglePlayFile(state.rvcOutputFile) },
                 onDelete = { vm.deleteOutputFile(state.rvcOutputFile) }
+            )
+        }
+
+        if (state.rvcMidiFile != null) {
+            OutputMidiCard(
+                file = state.rvcMidiFile,
+                metrics = state.rvcMidiMetrics,
+                isPlaying = state.playingPath == state.rvcMidiFile.absolutePath,
+                onTogglePlay = { vm.togglePlayFile(state.rvcMidiFile) },
+                onDelete = { vm.deleteOutputFile(state.rvcMidiFile) }
             )
         }
 
@@ -1092,13 +1854,16 @@ private fun ModelsScreen(state: VoicegerUiState, vm: VoicegerViewModel) {
                                             val uri = FileProvider.getUriForFile(
                                                 context, "${context.packageName}.fileprovider", item.file
                                             )
+                                            val isMidi = item.name.endsWith(".mid", ignoreCase = true)
                                             val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                                type = "audio/wav"
+                                                type = if (isMidi) "audio/midi" else "audio/wav"
                                                 putExtra(Intent.EXTRA_STREAM, uri)
                                                 putExtra(Intent.EXTRA_SUBJECT, item.name)
                                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                             }
-                                            context.startActivity(Intent.createChooser(shareIntent, "分享音频"))
+                                            context.startActivity(
+                                                Intent.createChooser(shareIntent, if (isMidi) "分享 MIDI" else "分享音频")
+                                            )
                                         }
                                     },
                                     modifier = Modifier.size(34.dp)
@@ -1120,34 +1885,267 @@ private fun ModelsScreen(state: VoicegerUiState, vm: VoicegerViewModel) {
             }
         }
 
-        // Detailed checklist
-        Text("基础模型与词典清单", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                for (item in state.modelStatuses) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+        // Detailed checklist (collapsed by default)
+        val readyModelCount = state.modelStatuses.count { it.exists }
+        val totalModelCount = state.modelStatuses.size
+        val totalModelMb = state.modelStatuses.filter { it.exists }.sumOf { it.sizeBytes } / 1_000_000.0
+        CollapsibleSectionCard(
+            title = "基础模型与词典清单",
+            summary = String.format(
+                Locale.US,
+                "已就绪 %d / %d 项 · 共 %.1f MB",
+                readyModelCount,
+                totalModelCount,
+                totalModelMb
+            )
+        ) {
+            HorizontalDivider()
+            for (item in state.modelStatuses) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${if (item.exists) "✅" else "❌"} [${item.category}] ${item.relativePath}",
+                        fontSize = 11.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (item.exists) {
                         Text(
-                            text = "${if (item.exists) "✅" else "❌"} [${item.category}] ${item.relativePath}",
+                            text = String.format(Locale.US, "%.1f MB", item.sizeBytes / 1_000_000.0),
                             fontSize = 11.sp,
-                            modifier = Modifier.weight(1f)
+                            color = Color.Gray
                         )
-                        if (item.exists) {
-                            Text(
-                                text = String.format(Locale.US, "%.1f MB", item.sizeBytes / 1_000_000.0),
-                                fontSize = 11.sp,
-                                color = Color.Gray
-                            )
-                        }
                     }
                 }
             }
         }
 
         VoicegerFooter()
+    }
+}
+
+@Composable
+private fun AnimatedTabIcon(
+    selected: Boolean,
+    icon: ImageVector,
+    contentDescription: String
+) {
+    val scale by animateFloatAsState(
+        targetValue = if (selected) 1.16f else 1.0f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium
+        ),
+        label = "tabIconScale"
+    )
+    Icon(
+        imageVector = icon,
+        contentDescription = contentDescription,
+        modifier = Modifier.graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+        }
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SpringSlider(
+    label: String,
+    valueText: String,
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    valueRange: ClosedFloatingPointRange<Float>,
+    discreteSteps: Int = 0
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isDragged by interactionSource.collectIsDraggedAsState()
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val isActive = isDragged || isPressed
+    val haptic = LocalHapticFeedback.current
+
+    val animatedValue by animateFloatAsState(
+        targetValue = value,
+        animationSpec = spring(
+            dampingRatio = if (discreteSteps > 0) 0.66f else 0.78f,
+            stiffness = if (isActive && discreteSteps == 0) Spring.StiffnessHigh else Spring.StiffnessMedium
+        ),
+        label = "sliderValue"
+    )
+    val thumbScale by animateFloatAsState(
+        targetValue = if (isActive) 1.32f else 1.0f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium
+        ),
+        label = "thumbScale"
+    )
+    val badgeScale by animateFloatAsState(
+        targetValue = if (isActive) 1.12f else 1.0f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium
+        ),
+        label = "badgeScale"
+    )
+    val badgeBg by animateColorAsState(
+        targetValue = if (isActive) ZundamonGreen else Color(0xFFE8F5E9),
+        animationSpec = tween(durationMillis = 160, easing = EmphasizedEasing),
+        label = "badgeBg"
+    )
+    val badgeFg by animateColorAsState(
+        targetValue = if (isActive) Color.White else ZundamonDarkGreen,
+        animationSpec = tween(durationMillis = 160, easing = EmphasizedEasing),
+        label = "badgeFg"
+    )
+    val trackHeight by animateDpAsState(
+        targetValue = if (isActive) 8.dp else 6.dp,
+        animationSpec = spring(
+            dampingRatio = 0.72f,
+            stiffness = Spring.StiffnessMedium
+        ),
+        label = "trackHeight"
+    )
+
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(label, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            Surface(
+                shape = CircleShape,
+                color = badgeBg,
+                modifier = Modifier.graphicsLayer {
+                    scaleX = badgeScale
+                    scaleY = badgeScale
+                }
+            ) {
+                Text(
+                    text = valueText,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = badgeFg,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                )
+            }
+        }
+        Slider(
+            value = animatedValue.coerceIn(valueRange.start, valueRange.endInclusive),
+            onValueChange = { raw ->
+                val next = if (discreteSteps > 0) {
+                    val intervals = discreteSteps + 1
+                    val span = valueRange.endInclusive - valueRange.start
+                    if (span > 0f) {
+                        val idx = ((raw - valueRange.start) / span * intervals)
+                            .roundToInt()
+                            .coerceIn(0, intervals)
+                        valueRange.start + span * idx / intervals.toFloat()
+                    } else {
+                        raw
+                    }
+                } else {
+                    raw
+                }
+                if (discreteSteps > 0 && next != value) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                }
+                onValueChange(next)
+            },
+            valueRange = valueRange,
+            steps = 0,
+            interactionSource = interactionSource,
+            thumb = {
+                Box(
+                    modifier = Modifier
+                        .size(20.dp)
+                        .graphicsLayer {
+                            scaleX = thumbScale
+                            scaleY = thumbScale
+                        }
+                        .shadow(if (isActive) 6.dp else 2.dp, CircleShape)
+                        .background(ZundamonGreen, CircleShape)
+                        .border(2.dp, Color.White, CircleShape)
+                )
+            },
+            track = { sliderState ->
+                SliderDefaults.Track(
+                    sliderState = sliderState,
+                    modifier = Modifier.height(trackHeight),
+                    thumbTrackGapSize = 0.dp,
+                    trackInsideCornerSize = 0.dp,
+                    drawStopIndicator = {},
+                    colors = SliderDefaults.colors(
+                        activeTrackColor = ZundamonGreen,
+                        inactiveTrackColor = Color(0xFFD8E8D8)
+                    )
+                )
+            }
+        )
+    }
+}
+
+@Composable
+private fun CollapsibleSectionCard(
+    title: String,
+    summary: String,
+    initiallyExpanded: Boolean = false,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    var expanded by rememberSaveable { mutableStateOf(initiallyExpanded) }
+    val arrowRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = spring(
+            dampingRatio = 0.72f,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "collapseArrow"
+    )
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(title, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    Text(summary, fontSize = 11.sp, color = Color.Gray)
+                }
+                Icon(
+                    imageVector = Icons.Default.ExpandMore,
+                    contentDescription = if (expanded) "收起" else "展开",
+                    tint = ZundamonDarkGreen,
+                    modifier = Modifier.graphicsLayer { rotationZ = arrowRotation }
+                )
+            }
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically(
+                    animationSpec = spring(
+                        dampingRatio = 0.8f,
+                        stiffness = Spring.StiffnessMediumLow
+                    )
+                ) + fadeIn(animationSpec = tween(220, easing = EmphasizedEasing)),
+                exit = shrinkVertically(
+                    animationSpec = tween(220, easing = EmphasizedEasing)
+                ) + fadeOut(animationSpec = tween(150))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    content = content
+                )
+            }
+        }
     }
 }
 
@@ -1205,6 +2203,103 @@ private fun OutputAudioCard(
                 OutlinedButton(
                     onClick = onDelete,
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFC62828))
+                ) {
+                    Icon(Icons.Default.Delete, contentDescription = "删除", modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OutputMidiCard(
+    file: File,
+    metrics: String,
+    isPlaying: Boolean,
+    onTogglePlay: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val context = LocalContext.current
+    val saveLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("audio/midi")
+    ) { destUri ->
+        if (destUri != null) {
+            runCatching {
+                context.contentResolver.openOutputStream(destUri)?.use { out ->
+                    file.inputStream().use { input -> input.copyTo(out) }
+                } ?: error("无法打开目标位置")
+            }.onSuccess {
+                Toast.makeText(context, "MIDI 已保存", Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                Toast.makeText(context, "保存失败: ${err.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFFE8F5E9))
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("VOCALOID MIDI 导出 (.mid)", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = ZundamonDarkGreen)
+            Text(metrics, fontSize = 12.sp)
+            Text("文件: ${file.name}", fontSize = 11.sp, color = Color.DarkGray)
+            Text(
+                "标准 SMF Format 1 (PPQ=480, 严格单音)，可直接拖入 VOCALOID / SynthV / OpenUtau",
+                fontSize = 11.sp,
+                color = Color.Gray
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Button(
+                    onClick = onTogglePlay,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+                ) {
+                    Icon(if (isPlaying) Icons.Default.Stop else Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text(if (isPlaying) "停止" else "试听", fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = { saveLauncher.launch(file.name) },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+                ) {
+                    Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text("保存", fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = {
+                        runCatching {
+                            val uri = FileProvider.getUriForFile(
+                                context,
+                                "${context.packageName}.fileprovider",
+                                file
+                            )
+                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "audio/midi"
+                                putExtra(Intent.EXTRA_STREAM, uri)
+                                putExtra(Intent.EXTRA_SUBJECT, file.name)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            context.startActivity(Intent.createChooser(shareIntent, "分享 MIDI"))
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+                ) {
+                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text("分享", fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = onDelete,
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFC62828)),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
                 ) {
                     Icon(Icons.Default.Delete, contentDescription = "删除", modifier = Modifier.size(18.dp))
                 }

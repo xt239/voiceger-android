@@ -53,6 +53,15 @@ data class StreamingRvcResult(
     val backendSummary: String
 )
 
+data class MidiPitchExtractionResult(
+    val f0Hz: FloatArray,
+    val rms100fps: FloatArray,
+    val effectiveUpKey: Int,
+    val autoPitchNote: String,
+    val elapsedMs: Long,
+    val rmvpeBackendNote: String
+)
+
 /**
  * High-speed NPU-accelerated RVC v2 pipeline:
  *  - Outer context window = 500 frames (5.0s = 4.0s core + 2x0.5s context) for ContentVec, RMVPE, and rvc_pre.
@@ -95,6 +104,7 @@ class RvcEngine(
     private var tgtSr = 48000
     private var upp = 480
     private var loadedBackend: ComputeBackend? = null
+    private var loadedRmvpeBackend: ComputeBackend? = null
     private var loadedVoiceId: String = ""
     private var loadedVoiceName: String = "俊达萌"
     private var decFrames: Int = 64
@@ -137,22 +147,20 @@ class RvcEngine(
         val useStatic = (backend == ComputeBackend.QNN_HTP || backend == ComputeBackend.NNAPI)
 
         if (needBaseReload) {
-            onStatus("加载 ContentVec INT8 (6核)...")
-            vecSession = OrtSessionFactory.createSession(
-                context = context,
-                modelFile = File(rvcDir, "vec-768-layer-12.onnx"),
-                preferredBackend = ComputeBackend.CPU,
-                cpuThreads = 6,
-                useXnnpack = false
-            )
-            onStatus("加载 RMVPE 音高提取器 (${backend.shortLabel})...")
-            rmvpeSession = OrtSessionFactory.createSession(
-                context = context,
-                modelFile = File(rvcDir, "rmvpe.onnx"),
-                preferredBackend = backend,
-                symbolicDims = if (useStatic) mapOf("time" to RMVPE_FRAMES) else emptyMap(),
-                qnnSkelDir = qnnSkelDir
-            )
+            if (vecSession == null || loadedBackend != backend) {
+                onStatus("加载 ContentVec INT8 (6核)...")
+                vecSession?.session?.close()
+                vecSession = OrtSessionFactory.createSession(
+                    context = context,
+                    modelFile = File(rvcDir, "vec-768-layer-12.onnx"),
+                    preferredBackend = ComputeBackend.CPU,
+                    cpuThreads = 6,
+                    useXnnpack = false
+                )
+            }
+            if (rmvpeSession == null || loadedRmvpeBackend != backend) {
+                ensureRmvpeLoaded(backend, onStatus)
+            }
         }
 
         onStatus("加载角色「${voice.name}」编码器 (CPU 4核)...")
@@ -183,6 +191,139 @@ class RvcEngine(
         loadedVoiceId = voice.id
         loadedVoiceName = voice.name
         Log.i(TAG, "RVC loaded (voice=${voice.name}, sr=$tgtSr, decT=$decFrames): ${backendSummary()}")
+    }
+
+    suspend fun ensureRmvpeLoaded(
+        backend: ComputeBackend,
+        onStatus: (String) -> Unit = {}
+    ) = withContext(Dispatchers.IO) {
+        if (rmvpeSession != null && loadedRmvpeBackend == backend) return@withContext
+        rmvpeSession?.session?.close()
+        rmvpeSession = null
+        loadedRmvpeBackend = null
+        val useStatic = (backend == ComputeBackend.QNN_HTP || backend == ComputeBackend.NNAPI)
+        onStatus("加载 RMVPE 音高提取器 (${backend.shortLabel})...")
+        rmvpeSession = OrtSessionFactory.createSession(
+            context = context,
+            modelFile = File(rvcDir, "rmvpe.onnx"),
+            preferredBackend = backend,
+            symbolicDims = if (useStatic) mapOf("time" to RMVPE_FRAMES) else emptyMap(),
+            qnnSkelDir = qnnSkelDir
+        )
+        loadedRmvpeBackend = backend
+    }
+
+    /**
+     * Lightweight RMVPE-only streaming pitch + 100fps RMS extractor for VOCALOID MIDI export
+     * (skips ContentVec and HiFi-GAN vocoder for fast extraction & low RAM).
+     */
+    suspend fun extractPitchForMidi16kF32(
+        in16kF32File: File,
+        total16kSamples: Long,
+        inputPeakAbs: Float,
+        params: RvcParams,
+        backend: ComputeBackend,
+        onProgress: (String) -> Unit = {}
+    ): MidiPitchExtractionResult = withContext(Dispatchers.Default) {
+        val startMs = System.currentTimeMillis()
+        ensureRmvpeLoaded(backend, onProgress)
+        require(total16kSamples > 0L) { "输入音频为空" }
+
+        val chunkSamples = ENC_FRAMES * HOP_16K            // 80,000 samples (5.0s @ 16kHz)
+        val padSamples = PAD_FRAMES * HOP_16K              // 8,000 samples (0.5s)
+        val coreMaxSamples = chunkSamples - 2 * padSamples // 64,000 samples (4.0s)
+        val numChunks = maxOf(1, ((total16kSamples + coreMaxSamples - 1L) / coreMaxSamples).toInt())
+        val normScale = if (inputPeakAbs > 0.95f) 0.95f / inputPeakAbs else 1.0f
+        val rawChunkBytes = ByteArray(chunkSamples * 4)
+
+        val totalFrames = ((total16kSamples + HOP_16K - 1L) / HOP_16K).toInt().coerceAtLeast(1)
+        val allF0 = FloatArray(totalFrames)
+        val allRms = FloatArray(totalFrames)
+
+        RandomAccessFile(in16kF32File, "r").use { raf ->
+            val voicedForAuto = if (params.autoPitchShift) ArrayList<Float>() else null
+            for (c in 0 until numChunks) {
+                onProgress("提取 MIDI 人声音高第 ${c + 1}/$numChunks 段...")
+                val coreStart = c.toLong() * coreMaxSamples
+                val coreEnd = min(total16kSamples, coreStart + coreMaxSamples)
+                val coreLen16k = (coreEnd - coreStart).toInt()
+
+                val windowStart = coreStart - padSamples
+                val validSrcStart = max(0L, windowStart)
+                val validSrcEnd = min(total16kSamples, windowStart + chunkSamples)
+                val readCount = (validSrcEnd - validSrcStart).toInt()
+
+                val padded = FloatArray(chunkSamples)
+                if (readCount > 0) {
+                    raf.seek(validSrcStart * 4L)
+                    raf.readFully(rawChunkBytes, 0, readCount * 4)
+                    val bb = ByteBuffer.wrap(rawChunkBytes, 0, readCount * 4).order(ByteOrder.LITTLE_ENDIAN)
+                    val dstOff = (validSrcStart - windowStart).toInt()
+                    for (i in 0 until readCount) {
+                        val v = bb.float
+                        padded[dstOff + i] = if (v.isFinite()) v * normScale else 0f
+                    }
+                    if (dstOff > 0) {
+                        val firstVal = padded[dstOff]
+                        for (i in 0 until dstOff) padded[i] = firstVal
+                    }
+                }
+                val hp = NativeBridge.highpass48Hz16k(padded)
+                val midiThreshold = maxOf(params.rmvpeThreshold, 0.05f)
+                val f0Chunk = extractRmvpeF0(hp, midiThreshold)
+
+                val frameOffset = c * (ENC_FRAMES - 2 * PAD_FRAMES)
+                val coreFrames = min(ENC_FRAMES - 2 * PAD_FRAMES, (coreLen16k + HOP_16K - 1) / HOP_16K)
+                for (i in 0 until coreFrames) {
+                    val dstFrame = frameOffset + i
+                    if (dstFrame >= totalFrames) break
+                    val srcFrame = PAD_FRAMES + i
+                    val hz = if (srcFrame < f0Chunk.size) f0Chunk[srcFrame] else 0f
+                    allF0[dstFrame] = hz
+                    if (voicedForAuto != null && hz in 55.0f..1000.0f) {
+                        voicedForAuto.add(hz)
+                    }
+
+                    val sampleStart = padSamples + i * HOP_16K
+                    var sumSq = 0.0
+                    var cnt = 0
+                    for (s in 0 until HOP_16K) {
+                        val idx = sampleStart + s
+                        if (idx < hp.size) {
+                            val v = hp[idx].toDouble()
+                            sumSq += v * v
+                            cnt++
+                        }
+                    }
+                    allRms[dstFrame] = if (cnt > 0) sqrt(sumSq / cnt).toFloat() else 0f
+                }
+            }
+
+            var autoDelta = 0
+            var autoPitchNote = ""
+            if (voicedForAuto != null && voicedForAuto.size >= 10) {
+                voicedForAuto.sort()
+                val medianF0 = voicedForAuto[voicedForAuto.size / 2].toDouble()
+                val ideal = (12.0 * ln(AUTO_PITCH_TARGET_HZ / medianF0) / ln(2.0)).roundToInt()
+                autoDelta = when {
+                    medianF0 < AUTO_PITCH_LOW_HZ -> ideal.coerceIn(4, 8)
+                    medianF0 > AUTO_PITCH_HIGH_HZ -> ideal.coerceIn(-8, -4)
+                    else -> 0
+                }
+                val sign = if (autoDelta > 0) "+$autoDelta" else "$autoDelta"
+                autoPitchNote = " | 自动音高: ${sign}半音(源${medianF0.roundToInt()}Hz)"
+            }
+            val effectiveUpKey = (params.f0UpKey + autoDelta).coerceIn(-12, 12)
+            val elapsed = System.currentTimeMillis() - startMs
+            return@withContext MidiPitchExtractionResult(
+                f0Hz = allF0,
+                rms100fps = allRms,
+                effectiveUpKey = effectiveUpKey,
+                autoPitchNote = autoPitchNote,
+                elapsedMs = elapsed,
+                rmvpeBackendNote = rmvpeSession?.note ?: backend.shortLabel
+            )
+        }
     }
 
     fun backendSummary(): String {
@@ -727,6 +868,7 @@ class RvcEngine(
         preSession?.session?.close(); preSession = null
         decSession?.session?.close(); decSession = null
         loadedBackend = null
+        loadedRmvpeBackend = null
         loadedVoiceId = ""
     }
 }

@@ -39,6 +39,7 @@ data class EmotionPreset(
 
 data class TtsParams(
     val emotionId: String = "neutral",
+    val customRef: CustomTtsRef? = null,
     val language: TargetLanguage = TargetLanguage.AUTO,
     val temperature: Float = 1.0f,
     val topK: Int = 15,
@@ -102,6 +103,8 @@ class TtsEngine(
     private var samplingRate = 32000
     private var eosToken = 1024
     private var loadedBackend: ComputeBackend? = null
+    private var loadedVoiceId: String? = null
+    private var loadedVoiceName: String = "俊达萌"
 
     val presets = ArrayList<EmotionPreset>()
 
@@ -142,12 +145,17 @@ class TtsEngine(
         return presets
     }
 
-    suspend fun load(backend: ComputeBackend, onStatus: (String) -> Unit = {}) =
+    suspend fun load(
+        backend: ComputeBackend,
+        voice: TtsVoiceProfile? = null,
+        onStatus: (String) -> Unit = {}
+    ) =
         withContext(Dispatchers.IO) {
-            if (isLoaded && loadedBackend == backend) return@withContext
+            val targetVoiceId = voice?.id ?: "zundamon"
+            if (isLoaded && loadedBackend == backend && loadedVoiceId == targetVoiceId) return@withContext
             release()
 
-            val ttsDir = File(modelsRoot, "tts")
+            val ttsDir = voice?.ttsDir ?: File(modelsRoot, "tts")
             val manifestFile = File(modelsRoot, "manifest.json")
             if (manifestFile.exists()) {
                 val ttsMeta = JSONObject(manifestFile.readText()).optJSONObject("tts")
@@ -166,7 +174,8 @@ class TtsEngine(
             audioEmbTable = readFloatBin(File(ttsDir, "t2s_audio_emb.bin"))
             posPeTable = readFloatBin(File(ttsDir, "t2s_pos_pe.bin"))
 
-            onStatus("加载 T2S Encoder...")
+            val voiceTag = if (voice != null && !voice.isBuiltin) "[${voice.name}] " else ""
+            onStatus("${voiceTag}加载 T2S Encoder...")
             encSession = OrtSessionFactory.createSession(
                 context = context,
                 modelFile = File(ttsDir, "t2s_encoder.onnx"),
@@ -175,7 +184,7 @@ class TtsEngine(
                 useXnnpack = true
             )
 
-            onStatus("加载 T2S Prefill Decoder (INT8 6核)...")
+            onStatus("${voiceTag}加载 T2S Prefill Decoder (INT8 6核)...")
             fsDecSession = OrtSessionFactory.createSession(
                 context = context,
                 modelFile = File(ttsDir, "t2s_fsdec.onnx"),
@@ -184,7 +193,7 @@ class TtsEngine(
                 useXnnpack = false
             )
 
-            onStatus("加载静态 KV-Cache INT8 解码器 (CPU 6核零拷贝)...")
+            onStatus("${voiceTag}加载静态 KV-Cache INT8 解码器 (CPU 6核零拷贝)...")
             sDecSession = OrtSessionFactory.createSession(
                 context = context,
                 modelFile = File(ttsDir, "t2s_sdec_static_int8.onnx"),
@@ -194,7 +203,7 @@ class TtsEngine(
             )
             useFp16StaticKv = false
 
-            onStatus("加载 SoVITS V2 编码器 (CPU 6核)...")
+            onStatus("${voiceTag}加载 SoVITS V2 编码器 (CPU 6核)...")
             vitsPreSession = OrtSessionFactory.createSession(
                 context = context,
                 modelFile = File(ttsDir, "vits_pre.onnx"),
@@ -203,7 +212,7 @@ class TtsEngine(
                 useXnnpack = true
             )
 
-            onStatus("加载 SoVITS V2 亚像素声码器 (${backend.shortLabel})...")
+            onStatus("${voiceTag}加载 SoVITS V2 亚像素声码器 (${backend.shortLabel})...")
             vitsDecSession = OrtSessionFactory.createSession(
                 context = context,
                 modelFile = File(ttsDir, "vits_dec_subpix_T48.onnx"),
@@ -213,11 +222,14 @@ class TtsEngine(
                 isStaticGraph = true,
                 useXnnpack = true,
                 qnnSkelDir = qnnSkelDir,
-                requireFullNpu = true
+                requireFullNpu = true,
+                cacheTag = if (targetVoiceId == "zundamon") "" else targetVoiceId
             )
 
             loadedBackend = backend
-            Log.i(TAG, "TTS loaded (fp16Kv=$useFp16StaticKv, maxCache=$maxCache): ${backendSummary()}")
+            loadedVoiceId = targetVoiceId
+            loadedVoiceName = voice?.name ?: "俊达萌"
+            Log.i(TAG, "TTS loaded (voice=$targetVoiceId, fp16Kv=$useFp16StaticKv, maxCache=$maxCache): ${backendSummary()}")
         }
 
     private fun ensureChineseBertLoaded() {
@@ -237,26 +249,59 @@ class TtsEngine(
     fun backendSummary(): String {
         val dec = sDecSession?.note ?: "-"
         val vits = vitsDecSession?.let { "${it.note}[T=$VITS_WIN_T]" } ?: "-"
-        return "T2S:$dec | VITS:$vits"
+        return "角色:$loadedVoiceName | T2S:$dec | VITS:$vits"
     }
 
     suspend fun synthesize(
         text: String,
         params: TtsParams,
         backend: ComputeBackend,
+        voice: TtsVoiceProfile? = null,
         onProgress: (String) -> Unit = {}
     ): TtsResult = withContext(Dispatchers.Default) {
         val startMs = System.currentTimeMillis()
-        if (!isLoaded || loadedBackend != backend) {
-            load(backend, onProgress)
+        val targetVoiceId = voice?.id ?: "zundamon"
+        if (!isLoaded || loadedBackend != backend || loadedVoiceId != targetVoiceId) {
+            load(backend, voice, onProgress)
         }
 
-        val preset = presets.firstOrNull { it.id == params.emotionId } ?: presets.first()
-        val sentences = frontend.splitSentences(text)
+        val activeRef = if (params.customRef != null) {
+            TtsReferenceExtractor.ensureRefTrimmed(context, params.customRef, modelsRoot, onProgress)
+        } else {
+            null
+        }
+        val maxSentenceChars = if (activeRef != null) 38 else 60
+        val sentences = frontend.splitSentences(text, maxSentenceChars)
         require(sentences.isNotEmpty()) { "请输入要合成的文本" }
 
-        val sslFloats = readFloatBin(preset.sslFile)
-        val referSpecFloats = readFloatBin(preset.referSpecFile)
+        val refSeq: LongArray
+        val refBert: FloatArray
+        val sslFloats: FloatArray
+        val sslShape: LongArray
+        val referSpecFloats: FloatArray
+        val referSpecShape: LongArray
+
+        if (activeRef != null) {
+            onProgress("准备自定义参考音频「${activeRef.name}」音素特征...")
+            val normRefText = ensureTrailingPunctuation(activeRef.refText, activeRef.refLanguage)
+            val refSegs = frontend.processSentence(normRefText, activeRef.refLanguage)
+            val (rSeq, rBert) = buildTextAndBert(refSegs)
+            require(rSeq.isNotEmpty()) { "自定义参考文本未解析出有效音素，请检查参考文本" }
+            refSeq = rSeq
+            refBert = rBert
+            sslFloats = readFloatBin(activeRef.sslFile)
+            sslShape = activeRef.sslShape
+            referSpecFloats = readFloatBin(activeRef.referSpecFile)
+            referSpecShape = activeRef.referSpecShape
+        } else {
+            val preset = presets.firstOrNull { it.id == params.emotionId } ?: presets.first()
+            refSeq = preset.refSeq
+            refBert = FloatArray(refSeq.size * BERT_DIM)
+            sslFloats = readFloatBin(preset.sslFile)
+            sslShape = preset.sslShape
+            referSpecFloats = readFloatBin(preset.referSpecFile)
+            referSpecShape = preset.referSpecShape
+        }
 
         val allAudioChunks = ArrayList<FloatArray>()
         var totalTokens = 0
@@ -266,7 +311,8 @@ class TtsEngine(
         for ((idx, sentence) in sentences.withIndex()) {
             onProgress("合成第 ${idx + 1}/${sentences.size} 句...")
             val t0 = System.currentTimeMillis()
-            val segments = frontend.processSentence(sentence, params.language)
+            val normSentence = ensureTrailingPunctuation(sentence, params.language)
+            val segments = frontend.processSentence(normSentence, params.language)
             if (segments.isEmpty()) continue
 
             val (textSeq, textBert) = buildTextAndBert(segments)
@@ -274,9 +320,12 @@ class TtsEngine(
             stageMs[0] += System.currentTimeMillis() - t0
 
             val (chunkAudio, tokenCount) = runSingleSentenceStatic(
-                preset = preset,
+                refSeq = refSeq,
+                refBert = refBert,
                 sslFloats = sslFloats,
+                sslShape = sslShape,
                 referSpecFloats = referSpecFloats,
+                referSpecShape = referSpecShape,
                 textSeq = textSeq,
                 textBert = textBert,
                 params = params,
@@ -318,6 +367,13 @@ class TtsEngine(
             elapsedMs = elapsed,
             backendSummary = detail
         )
+    }
+
+    private fun ensureTrailingPunctuation(text: String, lang: TargetLanguage): String {
+        val t = text.trim()
+        if (t.isEmpty()) return t
+        val endPunct = setOf('。', '.', '！', '!', '？', '?', '，', ',', '…', '—', '-', ';', '；')
+        return if (t.last() in endPunct) t else t + if (lang == TargetLanguage.ENGLISH) "." else "。"
     }
 
     private fun buildTextAndBert(segments: List<FrontendSegment>): Pair<LongArray, FloatArray> {
@@ -380,9 +436,12 @@ class TtsEngine(
     }
 
     private fun runSingleSentenceStatic(
-        preset: EmotionPreset,
+        refSeq: LongArray,
+        refBert: FloatArray,
         sslFloats: FloatArray,
+        sslShape: LongArray,
         referSpecFloats: FloatArray,
+        referSpecShape: LongArray,
         textSeq: LongArray,
         textBert: FloatArray,
         params: TtsParams,
@@ -396,9 +455,6 @@ class TtsEngine(
         val vitsPre = vitsPreSession!!.session
         val vitsDec = vitsDecSession!!.session
 
-        val refSeq = preset.refSeq
-        val refBert = FloatArray(refSeq.size * BERT_DIM)
-
         // 1. T2S Encoder
         val tEnc = System.currentTimeMillis()
         var xArr = FloatArray(0)
@@ -410,7 +466,7 @@ class TtsEngine(
             OnnxTensor.createTensor(env, LongBuffer.wrap(textSeq), longArrayOf(1, textSeq.size.toLong())).use { tTextSeq ->
                 OnnxTensor.createTensor(env, FloatBuffer.wrap(refBert), longArrayOf(refSeq.size.toLong(), BERT_DIM.toLong())).use { tRefBert ->
                     OnnxTensor.createTensor(env, FloatBuffer.wrap(textBert), longArrayOf(textSeq.size.toLong(), BERT_DIM.toLong())).use { tTextBert ->
-                        OnnxTensor.createTensor(env, FloatBuffer.wrap(sslFloats), preset.sslShape).use { tSsl ->
+                        OnnxTensor.createTensor(env, FloatBuffer.wrap(sslFloats), sslShape).use { tSsl ->
                             enc.run(
                                 mapOf(
                                     "ref_seq" to tRefSeq,
@@ -491,7 +547,7 @@ class TtsEngine(
 
         OnnxTensor.createTensor(env, LongBuffer.wrap(textSeq), longArrayOf(1, textSeq.size.toLong())).use { tText ->
             OnnxTensor.createTensor(env, LongBuffer.wrap(predSem), longArrayOf(1, 1, predSem.size.toLong())).use { tSem ->
-                OnnxTensor.createTensor(env, FloatBuffer.wrap(referSpecFloats), preset.referSpecShape).use { tSpec ->
+                OnnxTensor.createTensor(env, FloatBuffer.wrap(referSpecFloats), referSpecShape).use { tSpec ->
                     OnnxTensor.createTensor(env, FloatBuffer.wrap(rnd), longArrayOf(1, 192, rndLen.toLong())).use { tRnd ->
                         vitsPre.run(
                             mapOf(
@@ -609,10 +665,11 @@ class TtsEngine(
 
         var nextTok = sampleLogits(
             firstLogits, promptHistory,
-            params.temperature, params.topK, params.topP, params.repetitionPenalty, rng
+            params.temperature, params.topK, params.topP, params.repetitionPenalty, rng,
+            allowEos = false
         )
         val maxSteps = min(params.maxTokensPerSentence, maxCache - curLenStart - 1)
-        if (nextTok == eosToken || maxSteps <= 0) return generated
+        if (maxSteps <= 0) return generated
 
         val kvElems = NUM_LAYERS * maxCache * EMBED_DIM
         val kDirect = ByteBuffer.allocateDirect(kvElems * 2).order(ByteOrder.nativeOrder())
@@ -696,12 +753,14 @@ class TtsEngine(
                             curLen++
                             yLen++
 
-                            val argmaxTok = argmax(stepLogits)
+                            val allowEos = step >= 11
+                            val argmaxTok = if (allowEos) argmax(stepLogits) else -1
                             nextTok = sampleLogits(
                                 stepLogits, promptHistory,
-                                params.temperature, params.topK, params.topP, params.repetitionPenalty, rng
+                                params.temperature, params.topK, params.topP, params.repetitionPenalty, rng,
+                                allowEos = allowEos
                             )
-                            if (nextTok == eosToken || argmaxTok == eosToken) break
+                            if (allowEos && (nextTok == eosToken || argmaxTok == eosToken)) break
                             generated.add(nextTok.toLong())
                             promptHistory.add(nextTok)
                         }
@@ -733,10 +792,11 @@ class TtsEngine(
 
         var nextTok = sampleLogits(
             firstLogits, promptHistory,
-            params.temperature, params.topK, params.topP, params.repetitionPenalty, rng
+            params.temperature, params.topK, params.topP, params.repetitionPenalty, rng,
+            allowEos = false
         )
         val maxSteps = min(params.maxTokensPerSentence, maxCache - curLenStart - 1)
-        if (nextTok == eosToken || maxSteps <= 0) return generated
+        if (maxSteps <= 0) return generated
 
         val kvElems = NUM_LAYERS * maxCache * EMBED_DIM
         val kDirect = ByteBuffer.allocateDirect(kvElems * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
@@ -811,12 +871,14 @@ class TtsEngine(
                             curLen++
                             yLen++
 
-                            val argmaxTok = argmax(stepLogits)
+                            val allowEos = step >= 11
+                            val argmaxTok = if (allowEos) argmax(stepLogits) else -1
                             nextTok = sampleLogits(
                                 stepLogits, promptHistory,
-                                params.temperature, params.topK, params.topP, params.repetitionPenalty, rng
+                                params.temperature, params.topK, params.topP, params.repetitionPenalty, rng,
+                                allowEos = allowEos
                             )
-                            if (nextTok == eosToken || argmaxTok == eosToken) break
+                            if (allowEos && (nextTok == eosToken || argmaxTok == eosToken)) break
                             generated.add(nextTok.toLong())
                             promptHistory.add(nextTok)
                         }
@@ -834,15 +896,20 @@ class TtsEngine(
         topK: Int,
         topP: Float,
         repetitionPenalty: Float,
-        rng: Random
+        rng: Random,
+        allowEos: Boolean = true
     ): Int {
         val n = rawLogits.size
         val logits = DoubleArray(n) { rawLogits[it].toDouble() }
 
+        if (!allowEos && eosToken in 0 until n) {
+            logits[eosToken] = -1e9
+        }
+
         if (repetitionPenalty != 1.0f && prevTokens.isNotEmpty()) {
             val seen = HashSet<Int>(prevTokens.size)
             for (t in prevTokens) {
-                if (t in 0 until n && seen.add(t)) {
+                if (t in 0 until n && (allowEos || t != eosToken) && seen.add(t)) {
                     logits[t] = if (logits[t] < 0.0) logits[t] * repetitionPenalty else logits[t] / repetitionPenalty
                 }
             }
@@ -925,6 +992,8 @@ class TtsEngine(
         bertSession?.session?.close(); bertSession = null
         frontend.release()
         loadedBackend = null
+        loadedVoiceId = null
+        loadedVoiceName = "俊达萌"
     }
 
     /**
@@ -937,8 +1006,8 @@ class TtsEngine(
         onProgress: (String) -> Unit = {}
     ): TtsBenchmarkResult = withContext(Dispatchers.Default) {
         val tLoad0 = System.currentTimeMillis()
-        if (!isLoaded || loadedBackend != backend) {
-            load(backend, onProgress)
+        if (!isLoaded || loadedBackend != backend || loadedVoiceId != "zundamon") {
+            load(backend, null, onProgress)
         }
         val loadMs = System.currentTimeMillis() - tLoad0
 

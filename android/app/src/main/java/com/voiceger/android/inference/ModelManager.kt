@@ -4,8 +4,10 @@ import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import com.voiceger.android.frontend.TargetLanguage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.File
@@ -45,6 +47,8 @@ class ModelManager(private val context: Context) {
             mkdirs()
             File(this, "rvc").mkdirs()
             File(this, "tts/presets").mkdirs()
+            File(this, "tts/voices").mkdirs()
+            File(this, "tts/custom_refs").mkdirs()
             File(this, "tts/frontend/open_jtalk_dic").mkdirs()
         }
 
@@ -68,6 +72,8 @@ class ModelManager(private val context: Context) {
         "tts/t2s_pos_pe.bin" to "TTS",
         "tts/vits_pre.onnx" to "TTS",
         "tts/vits_dec_subpix_T48.onnx" to "TTS",
+        "tts/cnhubert_int8.onnx" to "TTS",
+        "tts/templates/v2/weight_map.json" to "TTS",
         "tts/bert_zh_int8.onnx" to "TTS-ZH",
         "tts/presets/presets.json" to "TTS",
         "tts/frontend/symbols_v2.json" to "Frontend",
@@ -157,9 +163,108 @@ class ModelManager(private val context: Context) {
         return ok
     }
 
+    /**
+     * Lists built-in Zundamon TTS plus any user-imported GPT-SoVITS v2 (.ckpt/.pth) voices.
+     */
+    fun listTtsVoices(): List<TtsVoiceProfile> {
+        val list = ArrayList<TtsVoiceProfile>()
+        val builtinTtsDir = File(modelsRoot, "tts")
+        list.add(
+            TtsVoiceProfile(
+                id = "zundamon",
+                name = "俊达萌 (内置)",
+                isBuiltin = true,
+                ttsDir = builtinTtsDir
+            )
+        )
+        val voicesRoot = File(builtinTtsDir, "voices")
+        val dirs = voicesRoot.listFiles()?.filter { it.isDirectory }?.sortedByDescending { it.lastModified() } ?: emptyList()
+        for (dir in dirs) {
+            val metaFile = File(dir, "voice.json")
+            val enc = File(dir, "t2s_encoder.onnx")
+            val fs = File(dir, "t2s_fsdec.onnx")
+            val sd = File(dir, "t2s_sdec_static_int8.onnx")
+            val vp = File(dir, "vits_pre.onnx")
+            val vd = File(dir, "vits_dec_subpix_T48.onnx")
+            if (!metaFile.exists() || !enc.exists() || !fs.exists() || !sd.exists() || !vp.exists() || !vd.exists()) continue
+            runCatching {
+                val obj = JSONObject(metaFile.readText())
+                val defRef = obj.optString("default_ref_id", "").ifEmpty { null }
+                list.add(
+                    TtsVoiceProfile(
+                        id = obj.optString("id", dir.name),
+                        name = obj.optString("name", dir.name),
+                        isBuiltin = false,
+                        ttsDir = dir,
+                        defaultRefId = defRef,
+                        voiceDir = dir
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    fun deleteTtsVoice(voiceId: String): Boolean {
+        if (voiceId == "zundamon") return false
+        val dir = File(modelsRoot, "tts/voices/$voiceId")
+        val ok = if (dir.exists()) dir.deleteRecursively() else false
+        File(context.cacheDir, "qnn_htp_cache").listFiles()
+            ?.filter { it.name.contains("_${voiceId}_") }
+            ?.forEach { it.delete() }
+        return ok
+    }
+
+    fun listCustomTtsRefs(): List<CustomTtsRef> {
+        val refsRoot = File(modelsRoot, "tts/custom_refs")
+        val dirs = refsRoot.listFiles()?.filter { it.isDirectory }?.sortedByDescending { it.lastModified() } ?: emptyList()
+        val list = ArrayList<CustomTtsRef>()
+        for (dir in dirs) {
+            val metaFile = File(dir, "ref.json")
+            val sslFile = File(dir, "ssl.bin")
+            val specFile = File(dir, "spec.bin")
+            val previewWav = File(dir, "preview.wav")
+            if (!metaFile.exists() || !sslFile.exists() || !specFile.exists()) continue
+            runCatching {
+                val obj = JSONObject(metaFile.readText())
+                val sslShapeArr = obj.getJSONArray("ssl_shape")
+                val specShapeArr = obj.getJSONArray("spec_shape")
+                val langName = obj.optString("ref_lang", TargetLanguage.AUTO.name)
+                val lang = runCatching { TargetLanguage.valueOf(langName) }.getOrDefault(TargetLanguage.AUTO)
+                list.add(
+                    CustomTtsRef(
+                        id = obj.optString("id", dir.name),
+                        name = obj.optString("name", dir.name),
+                        refText = obj.getString("ref_text"),
+                        refLanguage = lang,
+                        previewWavFile = previewWav,
+                        sslFile = sslFile,
+                        sslShape = LongArray(sslShapeArr.length()) { sslShapeArr.getLong(it) },
+                        referSpecFile = specFile,
+                        referSpecShape = LongArray(specShapeArr.length()) { specShapeArr.getLong(it) },
+                        refDir = dir,
+                        trimVersion = obj.optInt("trim_version", 1)
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    fun deleteCustomTtsRef(refId: String): Boolean {
+        val dir = File(modelsRoot, "tts/custom_refs/$refId")
+        return if (dir.exists()) dir.deleteRecursively() else false
+    }
+
     fun listOutputFiles(): List<OutputAudioItem> {
         val files = outputRoot.listFiles()
-            ?.filter { it.isFile && (it.name.endsWith(".wav", ignoreCase = true) || it.name.endsWith(".mp3", ignoreCase = true)) }
+            ?.filter {
+                it.isFile && (
+                    it.name.endsWith(".wav", ignoreCase = true) ||
+                        it.name.endsWith(".mp3", ignoreCase = true) ||
+                        it.name.endsWith(".mid", ignoreCase = true)
+                    )
+            }
             ?.sortedByDescending { it.lastModified() }
             ?: emptyList()
         return files.map { f ->
